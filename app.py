@@ -233,36 +233,50 @@ def track_from_api(item):
     }
 
 
+class ProtectedTrackError(Exception):
+    """Track is DRM-protected, preview-only (Go+) or blocked — it cannot be downloaded."""
+
+
+def mark_protected(url):
+    cache_set("protected:" + url, True)
+
+
+def is_downloadable(track):
+    return bool(pick_transcoding(track.get("transcodings") or [])) and not cache_get(
+        "protected:" + track["url"], ttl=None)
+
+
+def _tracks_from_collection(collection):
+    tracks = [
+        track_from_api(i) for i in collection or []
+        if i.get("permalink_url") and i.get("policy") != "BLOCK"
+    ]
+    # Hide DRM-protected / preview-only tracks: the user never sees what can't be sent.
+    return [t for t in tracks if is_downloadable(t)]
+
+
 def _search_api(query, limit):
-    data = sc_get(f"{SC_API}/search/tracks", q=query, limit=limit, offset=0, app_locale="en")
-    tracks = [track_from_api(i) for i in data.get("collection") or [] if i.get("permalink_url")]
-    return [t for t in tracks if pick_transcoding(t["transcodings"])]  # hide preview-only / DRM tracks
+    # Ask for more than we show, because protected tracks are filtered out.
+    data = sc_get(f"{SC_API}/search/tracks", q=query, limit=limit * 2, offset=0, app_locale="en")
+    return _tracks_from_collection(data.get("collection"))[:limit]
 
 
 def _search_ytdlp(query, limit):
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist"}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
-    tracks = []
-    for e in info.get("entries") or []:
-        if not e.get("webpage_url"):
-            continue
-        artist, title = split_artist_title(e.get("title"), e.get("uploader"), e.get("artists"))
-        thumbs = {t.get("id"): t.get("url") for t in e.get("thumbnails") or []}
-        tracks.append({
-            "name": " ".join((e.get("title") or "Unknown title").split()),
-            "title": title, "artist": artist, "duration": int(e.get("duration") or 0),
-            "cover": thumbs.get("t500x500"), "url": e["webpage_url"], "auth": None, "transcodings": [],
-        })
-    return tracks
+    """Fallback: same API request, but with yt-dlp's client_id handling."""
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        ie = ydl.get_info_extractor("SoundcloudSearch")
+        ie.initialize()
+        data = ie._call_api(f"{SC_API}/search/tracks", query, query={
+            "q": query, "limit": limit * 2, "offset": 0, "app_locale": "en"})
+    return _tracks_from_collection(data.get("collection"))[:limit]
 
 
 def search_soundcloud(query, limit=SEARCH_LIMIT):
     query = " ".join(query.split())
-    key = "search3:" + query.lower()
+    key = "search4:" + query.lower()
     cached = cache_get(key)
     if cached is not None:
-        return cached
+        return [t for t in cached if is_downloadable(t)]
     try:
         tracks = _search_api(query, limit)
     except Exception as e:
@@ -340,7 +354,7 @@ def download_audio_direct(track):
     """Return (audio_bytes, ext) using the SoundCloud API and parallel HLS download."""
     t = pick_transcoding(track.get("transcodings") or [])
     if not t:
-        raise RuntimeError("No downloadable stream")
+        raise ProtectedTrackError("No downloadable stream")
     params = {"track_authorization": track["auth"]} if track.get("auth") else {}
     stream_url = sc_get(t["url"], **params)["url"]
     is_mp3 = "mpeg" in t["mime"] or t["preset"].startswith("mp3")
@@ -381,9 +395,17 @@ def download_audio_ytdlp(url):
 def download_audio(track):
     try:
         return download_audio_direct(track)
+    except ProtectedTrackError:
+        raise
     except Exception as e:
         log.warning("direct download failed (%s), falling back to yt-dlp", e)
+    try:
         return download_audio_ytdlp(track["url"])
+    except yt_dlp.utils.DownloadError as e:
+        msg = str(e)
+        if "DRM" in msg or "geo restrict" in msg.lower() or "not available" in msg.lower():
+            raise ProtectedTrackError(msg) from e
+        raise
 
 
 def fetch_cover(url):
@@ -550,9 +572,9 @@ _sessions = OrderedDict()
 _sessions_lock = threading.Lock()
 
 
-def _remember(chat_id, message_id, tracks):
+def _remember(chat_id, message_id, tracks, header=""):
     with _sessions_lock:
-        _sessions[(chat_id, message_id)] = tracks
+        _sessions[(chat_id, message_id)] = {"tracks": tracks, "header": header}
         while len(_sessions) > 500:
             _sessions.popitem(last=False)
 
@@ -603,7 +625,7 @@ def send_search(chat_id, query, header=None):
         return
     text, kb = results_page(tracks, 1)
     msg = bot.send_message(chat_id, header + text, reply_markup=kb, disable_web_page_preview=True)
-    _remember(chat_id, msg.message_id, tracks)
+    _remember(chat_id, msg.message_id, tracks, header)
 
 
 def safe_filename(name):
@@ -631,17 +653,18 @@ def chat_action(chat_id, action):
 
 
 def send_track(chat_id, track):
+    """Send the track. Returns "ok", "protected" or "error"."""
     cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
     if cached_id:
         try:
             bot.send_audio(chat_id, cached_id, caption=audio_caption(track))
-            return
+            return "ok"
         except Exception:
             log.info("cached file_id expired, downloading again")
 
     if track["duration"] > MAX_TRACK_SECONDS:
-        bot.send_message(chat_id, "❌ This track is too long to send (max 20 minutes).")
-        return
+        bot.send_message(chat_id, "This track is too long to send (max 20 minutes).")
+        return "error"
 
     started = time.monotonic()
     try:
@@ -662,9 +685,15 @@ def send_track(chat_id, track):
         log.info("sent %s in %.1fs", track["url"], time.monotonic() - started)
         if msg.audio:
             cache_set("tgfile2:" + track["url"], msg.audio.file_id)
-    except Exception as e:
+        return "ok"
+    except ProtectedTrackError as e:
+        log.info("protected track %s: %s", track["url"], e)
+        mark_protected(track["url"])
+        return "protected"
+    except Exception:
         log.exception("download failed")
-        bot.send_message(chat_id, f"Could not download this track: {html.escape(str(e))}")
+        bot.send_message(chat_id, "Could not download this track. Please try another one.")
+        return "error"
 
 
 def handle_identify(message, file_id, file_unique_id, file_size):
@@ -745,26 +774,47 @@ if bot:
     @bot.callback_query_handler(func=lambda c: True)
     def on_callback(call):
         chat_id, message_id = call.message.chat.id, call.message.message_id
-        tracks = _recall(chat_id, message_id)
-        if tracks is None:
-            bot.answer_callback_query(call.id, "⌛ These results expired. Search again.")
+        session = _recall(chat_id, message_id)
+        if session is None:
+            bot.answer_callback_query(call.id, "These results expired. Search again.")
             return
-        kind, _, value = call.data.partition(":")
-        if kind == "pg":
-            text, kb = results_page(tracks, int(value))
-            bot.answer_callback_query(call.id)
+        tracks, header = session["tracks"], session["header"]
+
+        def redraw(page):
+            if not tracks:
+                bot.edit_message_text(header + "No downloadable tracks left.", chat_id, message_id)
+                return
+            text, kb = results_page(tracks, page)
             try:
-                bot.edit_message_text(text, chat_id, message_id, reply_markup=kb, disable_web_page_preview=True)
+                bot.edit_message_text(header + text, chat_id, message_id, reply_markup=kb,
+                                      disable_web_page_preview=True)
             except apihelper.ApiTelegramException as e:
                 if "message is not modified" not in str(e):
                     raise
+
+        kind, _, value = call.data.partition(":")
+        if kind == "pg":
+            bot.answer_callback_query(call.id)
+            redraw(int(value))
         elif kind == "dl":
             idx = int(value)
             if not 0 <= idx < len(tracks):
-                bot.answer_callback_query(call.id, "❌ Unknown track")
+                bot.answer_callback_query(call.id, "Unknown track")
                 return
-            bot.answer_callback_query(call.id)
-            send_track(chat_id, tracks[idx])
+            track = tracks[idx]
+            status = send_track(chat_id, track)
+            if status == "protected":
+                # Remove it from the list instead of sending an error message.
+                if track in tracks:
+                    tracks.remove(track)
+                redraw(idx // TRACKS_PER_PAGE + 1)
+                answer = "This track is protected and can't be downloaded. Removed from the list."
+            else:
+                answer = None
+            try:
+                bot.answer_callback_query(call.id, answer, show_alert=bool(answer))
+            except apihelper.ApiTelegramException:
+                pass  # query too old (very long download)
         else:
             bot.answer_callback_query(call.id)
 
