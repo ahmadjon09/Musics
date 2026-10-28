@@ -647,7 +647,14 @@ if TELEGRAM_API_URL:
 # Without it the file is uploaded to the user's own chat with the bot and deleted right away.
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip() or None
 
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16) if BOT_TOKEN else None
+class _LogExceptions(telebot.ExceptionHandler):
+    def handle(self, exception):
+        log.error("handler error", exc_info=exception)
+        return True
+
+
+bot = (telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16, exception_handler=_LogExceptions())
+       if BOT_TOKEN else None)
 bot_status = "⚠️ `BOT_TOKEN` secret is not set — Telegram bot is disabled."
 BOT_USERNAME = ""
 
@@ -741,11 +748,30 @@ def start_link(payload):
 
 # ---------- keyboards ----------
 
+class SwitchInlineButton(types.InlineKeyboardButton):
+    """Inline-switch button that keeps an empty query.
+
+    telebot drops `switch_inline_query=""` when serialising, which turns the button into a
+    plain text button and Telegram rejects the whole message
+    ("Text buttons are not allowed in the inline keyboard").
+    """
+
+    def __init__(self, text, query="", current_chat=False):
+        super().__init__(text)
+        self._switch_field = "switch_inline_query_current_chat" if current_chat else "switch_inline_query"
+        self._switch_query = query
+
+    def to_dict(self):
+        data = super().to_dict()
+        data[self._switch_field] = self._switch_query
+        return data
+
+
 def audio_keyboard(track, inline=False):
     """Buttons under every audio: Lyrics · Similar · Share."""
     kb = types.InlineKeyboardMarkup()
     tid = track.get("id")
-    share = types.InlineKeyboardButton("↗ Share", switch_inline_query=f"{track['artist']} {track['title']}"[:200])
+    share = SwitchInlineButton("↗ Share", f"{track['artist']} {track['title']}"[:200])
     if inline:
         # Inline messages live in other chats, so these open the bot instead.
         row = [types.InlineKeyboardButton("Lyrics", url=start_link(f"ly_{tid}"))]
@@ -911,6 +937,39 @@ def file_id_for_inline(track, user_id):
     return msg.audio.file_id
 
 
+_inline_busy = set()
+_inline_lock = threading.Lock()
+
+
+def fill_inline_message(track_id, inline_message_id, user_id):
+    """Put the real audio into an inline placeholder message (only one worker per message)."""
+    with _inline_lock:
+        if inline_message_id in _inline_busy:
+            return
+        _inline_busy.add(inline_message_id)
+    try:
+        track = get_track(track_id)
+        file_id = file_id_for_inline(track, user_id)
+        bot.edit_message_media(
+            types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
+            inline_message_id=inline_message_id, reply_markup=audio_keyboard(track, inline=True))
+    except Exception as e:
+        log.warning("inline upload failed: %s", e)
+        if isinstance(e, ProtectedTrackError):
+            text = "This track is protected and can't be sent."
+        elif not STORAGE_CHAT_ID and ("403" in str(e) or "chat not found" in str(e)):
+            text = f"Open @{BOT_USERNAME} and press Start once, then try again."
+        else:
+            text = "Couldn't load this track."
+        try:
+            bot.edit_message_text(text, inline_message_id=inline_message_id)
+        except Exception:
+            pass
+    finally:
+        with _inline_lock:
+            _inline_busy.discard(inline_message_id)
+
+
 # ---------- song recognition ----------
 
 def shazam_card(result):
@@ -1006,8 +1065,8 @@ def help_text():
 
 def help_keyboard():
     kb = types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton("🔎 Try inline search", switch_inline_query_current_chat=""))
-    kb.row(types.InlineKeyboardButton("↗ Share the bot", switch_inline_query=""))
+    kb.row(SwitchInlineButton("🔎 Try inline search", current_chat=True))
+    kb.row(SwitchInlineButton("↗ Share the bot"))
     return kb
 
 
@@ -1126,46 +1185,34 @@ if bot:
                     reply_markup=audio_keyboard(t, inline=True)))
             else:
                 loading = types.InlineKeyboardMarkup()
-                loading.row(types.InlineKeyboardButton("Loading…", callback_data="noop"))
+                loading.row(types.InlineKeyboardButton("▶ Load audio", callback_data=f"il:{t['id']}"))
                 results.append(types.InlineQueryResultArticle(
                     id=f"t{t['id']}", title=t["title"],
                     description=f"{t['artist']} · {format_duration(t['duration'])}",
                     thumbnail_url=(t.get("cover") or "").replace("-t500x500.", "-t300x300.") or None,
                     input_message_content=types.InputTextMessageContent(
-                        f"🎧 <b>{esc(t['title'])}</b> — {esc(t['artist'])}\n<i>Loading…</i>", parse_mode="HTML"),
+                        f"🎧 <b>{esc(t['title'])}</b> — {esc(t['artist'])}", parse_mode="HTML"),
                     reply_markup=loading))
         bot.answer_inline_query(query.id, results, cache_time=60, button=types.InlineQueryResultsButton(
             "Open the bot", start_parameter="inline"))
 
     @bot.chosen_inline_handler(func=lambda r: True)
     def on_inline_chosen(result):
-        """Replace the 'Loading…' message with the real audio (needs /setinlinefeedback in BotFather)."""
-        if not result.result_id.startswith("t") or not result.inline_message_id:
-            return
-        try:
-            track = get_track(result.result_id[1:])
-            file_id = file_id_for_inline(track, result.from_user.id)
-            bot.edit_message_media(
-                types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
-                inline_message_id=result.inline_message_id, reply_markup=audio_keyboard(track, inline=True))
-        except Exception as e:
-            log.warning("inline upload failed: %s", e)
-            if isinstance(e, ProtectedTrackError):
-                text = "This track is protected and can't be sent."
-            elif not STORAGE_CHAT_ID and "403" in str(e):
-                text = f"Open @{BOT_USERNAME} and press Start once, then try again."
-            else:
-                text = "Couldn't load this track."
-            try:
-                bot.edit_message_text(text, inline_message_id=result.inline_message_id)
-            except Exception:
-                pass
+        """Auto-replace the placeholder with the audio. Only arrives if /setinlinefeedback is on;
+        otherwise the "▶ Load audio" button on the placeholder does the same job."""
+        log.info("chosen inline result %s", result.result_id)
+        if result.result_id.startswith("t") and result.inline_message_id:
+            fill_inline_message(result.result_id[1:], result.inline_message_id, result.from_user.id)
 
     # ----- buttons -----
 
     @bot.callback_query_handler(func=lambda c: True)
     def on_callback(call):
         kind, _, value = (call.data or "").partition(":")
+        if kind == "il" and call.inline_message_id:
+            bot.answer_callback_query(call.id, "Loading…")
+            fill_inline_message(value, call.inline_message_id, call.from_user.id)
+            return
         if kind == "noop" or call.message is None:
             bot.answer_callback_query(call.id)
             return

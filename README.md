@@ -35,13 +35,14 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 |---|---|---|
 | `BOT_TOKEN` | yes | Telegram bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_API_URL` | yes on HF | Proxy for the Telegram Bot API, e.g. `https://tg-proxy.<name>.workers.dev` |
-| `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately. |
+| `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately — so the user must have pressed Start in the bot once. Recommended. |
 
 ### BotFather settings (for inline mode)
 
 1. `/setinline` → choose the bot → enter a placeholder, e.g. `Search music…`
 2. `/setinlinefeedback` → choose the bot → `100%`
-   (needed so the bot can replace "Loading…" with the audio after a result is picked)
+   (the picked track then turns into audio automatically; without it, the message shows a
+   **▶ Load audio** button that does the same on tap)
 
 The command menu and the bot description are set automatically on start
 (the description only if you haven't set one yourself).
