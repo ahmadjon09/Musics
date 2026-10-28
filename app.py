@@ -69,7 +69,6 @@ SEARCH_LIMIT = 20
 TRACKS_PER_PAGE = 10
 MAX_TRACK_SECONDS = 20 * 60
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # Telegram bots can send files up to 50 MB
-SOURCE_NAME = "SoundCloud"
 
 # ==========================================
 # FILE CACHE
@@ -99,13 +98,28 @@ def cache_get(key, ttl=CACHE_TTL):
     return None
 
 
+_cache_dirty = threading.Event()
+
+
+def _cache_saver():
+    while True:
+        _cache_dirty.wait()
+        time.sleep(3)  # batch writes
+        _cache_dirty.clear()
+        with _cache_lock:
+            try:
+                _save_cache()
+            except OSError as e:
+                log.warning("Failed to save cache: %s", e)
+
+
+threading.Thread(target=_cache_saver, daemon=True, name="cache-saver").start()
+
+
 def cache_set(key, value):
     with _cache_lock:
         _cache[key] = {"v": value, "t": time.time()}
-        try:
-            _save_cache()
-        except OSError as e:
-            log.warning("Failed to save cache: %s", e)
+    _cache_dirty.set()
 
 
 def cache_size():
@@ -222,6 +236,7 @@ def track_from_api(item):
         for t in (item.get("media") or {}).get("transcodings") or [] if t.get("url")
     ]
     return {
+        "id": str(item.get("id") or ""),
         "name": " ".join((item.get("title") or "Unknown title").split()),
         "title": title,
         "artist": artist,
@@ -273,17 +288,17 @@ def _search_ytdlp(query, limit):
 
 def search_soundcloud(query, limit=SEARCH_LIMIT):
     query = " ".join(query.split())
-    key = "search4:" + query.lower()
+    key = "search5:" + query.lower()
     cached = cache_get(key)
     if cached is not None:
-        return [t for t in cached if is_downloadable(t)]
+        return remember_tracks([t for t in cached if is_downloadable(t)])
     try:
         tracks = _search_api(query, limit)
     except Exception as e:
         log.warning("SoundCloud API search failed (%s), falling back to yt-dlp", e)
         tracks = _search_ytdlp(query, limit)
     cache_set(key, tracks)
-    return tracks
+    return remember_tracks(tracks)
 
 
 @contextmanager
@@ -456,8 +471,67 @@ def tag_audio(data, ext, track, cover):
         return data
 
 
-def audio_caption(track):
-    return f'Source: <a href="{html.escape(track["url"], quote=True)}">{SOURCE_NAME}</a>'
+# ---------- track registry, related tracks, lyrics ----------
+
+_tracks = OrderedDict()  # SoundCloud id -> track (for inline mode, deep links, "Similar")
+_tracks_lock = threading.Lock()
+
+
+def remember_tracks(tracks):
+    with _tracks_lock:
+        for t in tracks:
+            if t.get("id"):
+                _tracks[t["id"]] = t
+                _tracks.move_to_end(t["id"])
+        while len(_tracks) > 5000:
+            _tracks.popitem(last=False)
+    return tracks
+
+
+def get_track(track_id):
+    with _tracks_lock:
+        track = _tracks.get(track_id)
+    if track is None:
+        track = track_from_api(sc_get(f"{SC_API}/tracks/{track_id}"))
+        remember_tracks([track])
+    return track
+
+
+def related_tracks(track_id, limit=SEARCH_LIMIT):
+    key = "related:" + track_id
+    cached = cache_get(key)
+    if cached is None:
+        data = sc_get(f"{SC_API}/tracks/{track_id}/related", limit=limit * 2, offset=0)
+        cached = _tracks_from_collection(data.get("collection"))[:limit]
+        cache_set(key, cached)
+    return remember_tracks([t for t in cached if is_downloadable(t)])
+
+
+LRCLIB_HEADERS = {"User-Agent": "Musics Telegram bot (https://github.com/ahmadjon09/Musics)",
+                  "Origin": None, "Referer": None}
+
+
+def fetch_lyrics(artist="", title="", query=""):
+    """Plain lyrics from lrclib.net (free, no API key). Returns (lyrics, artist, title) or None."""
+    key = "lyrics:" + (query or f"{artist}|{title}").lower()
+    cached = cache_get(key, ttl=7 * CACHE_TTL)
+    if cached is not None:
+        return tuple(cached) if cached else None
+    attempts = [{"q": query}] if query else [{"track_name": title, "artist_name": artist},
+                                             {"q": f"{artist} {title}"}]
+    found = None
+    for params in attempts:
+        try:
+            r = http.get("https://lrclib.net/api/search", params=params, headers=LRCLIB_HEADERS, timeout=10)
+            items = r.json() if r.ok else []
+        except (requests.RequestException, ValueError):
+            items = []
+        hit = next((i for i in items if i.get("plainLyrics")), None)
+        if hit:
+            found = (hit["plainLyrics"].strip(), hit.get("artistName") or artist, hit.get("trackName") or title)
+            break
+    cache_set(key, list(found) if found else [])
+    return found
 
 
 # ==========================================
@@ -548,11 +622,16 @@ def identify(path, use_gpu=True):
     track = result.get("track")
     if not track:
         return None
+    meta = {m.get("title"): m.get("text") for sec in track.get("sections") or []
+            for m in sec.get("metadata") or [] if m.get("title")}
     return {
         "title": track.get("title") or "Unknown title",
         "artist": track.get("subtitle") or "Unknown artist",
         "url": track.get("url"),
-        "cover": (track.get("images") or {}).get("coverart"),
+        "cover": (track.get("images") or {}).get("coverarthq") or (track.get("images") or {}).get("coverart"),
+        "album": meta.get("Album"),
+        "released": meta.get("Released"),
+        "genre": (track.get("genres") or {}).get("primary"),
     }
 
 
@@ -564,10 +643,21 @@ if TELEGRAM_API_URL:
     apihelper.API_URL = TELEGRAM_API_URL + "/bot{0}/{1}"
     apihelper.FILE_URL = TELEGRAM_API_URL + "/file/bot{0}/{1}"
 
+# Optional private channel/group (bot is admin) used to upload tracks for inline mode.
+# Without it the file is uploaded to the user's own chat with the bot and deleted right away.
+STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip() or None
+
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16) if BOT_TOKEN else None
 bot_status = "⚠️ `BOT_TOKEN` secret is not set — Telegram bot is disabled."
+BOT_USERNAME = ""
 
-# results message (chat_id, message_id) -> tracks
+# Telegram message effects (private chats only)
+EFFECT_FIRE = "5104841245755180586"
+EFFECT_PARTY = "5046509860389126442"
+
+NO_PREVIEW = types.LinkPreviewOptions(is_disabled=True)
+
+# results message (chat_id, message_id) -> {"tracks", "header"}
 _sessions = OrderedDict()
 _sessions_lock = threading.Lock()
 
@@ -584,57 +674,50 @@ def _recall(chat_id, message_id):
         return _sessions.get((chat_id, message_id))
 
 
-def results_page(tracks, page):
-    pages = max(1, -(-len(tracks) // TRACKS_PER_PAGE))
-    page = min(max(page, 1), pages)
-    start = (page - 1) * TRACKS_PER_PAGE
-    lines = []
-    for i, t in enumerate(tracks[start:start + TRACKS_PER_PAGE], start + 1):
-        lines.append(f"{i}. {html.escape(t['name'])}  <i>{format_duration(t['duration'])}</i>")
-    if pages > 1:
-        lines.append(f"\n{page}/{pages}")
+# ---------- small helpers ----------
 
-    kb = types.InlineKeyboardMarkup()
-    numbers = [
-        types.InlineKeyboardButton(str(i), callback_data=f"dl:{i - 1}")
-        for i in range(start + 1, min(start + TRACKS_PER_PAGE, len(tracks)) + 1)
-    ]
-    for row in range(0, len(numbers), 5):
-        kb.row(*numbers[row:row + 5])
-    nav = []
-    if page > 1:
-        nav.append(types.InlineKeyboardButton("« Prev", callback_data=f"pg:{page - 1}"))
-    if page < pages:
-        nav.append(types.InlineKeyboardButton("Next »", callback_data=f"pg:{page + 1}"))
-    if nav:
-        kb.row(*nav)
-    return "\n".join(lines), kb
+def esc(text):
+    return html.escape(str(text or ""))
 
 
-def send_search(chat_id, query, header=None):
-    header = header or f"<b>{html.escape(query)}</b>\n\n"
-    try:
-        with chat_action(chat_id, "typing"):
-            tracks = search_soundcloud(query)
-    except Exception:
-        log.exception("search failed")
-        bot.send_message(chat_id, "Search failed. Please try again later.")
-        return
-    if not tracks:
-        bot.send_message(chat_id, f"Nothing found for <b>{html.escape(query)}</b>.")
-        return
-    text, kb = results_page(tracks, 1)
-    msg = bot.send_message(chat_id, header + text, reply_markup=kb, disable_web_page_preview=True)
-    _remember(chat_id, msg.message_id, tracks, header)
+def shorten(text, limit=42):
+    text = str(text or "")
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 def safe_filename(name):
     return re.sub(r'[\\/:*?"<>|]+', " ", name).strip()[:100] or "audio"
 
 
+def audio_caption(track=None):
+    # The source is intentionally hidden; the caption only carries the bot's name.
+    return f"@{BOT_USERNAME}" if BOT_USERNAME else None
+
+
+def is_private(chat_id):
+    return isinstance(chat_id, int) and chat_id > 0
+
+
+def with_effect(send, chat_id, *args, effect=None, **kwargs):
+    """Send with a message effect in private chats; silently retry without it if Telegram refuses."""
+    if effect and is_private(chat_id):
+        try:
+            return send(chat_id, *args, message_effect_id=effect, **kwargs)
+        except apihelper.ApiTelegramException as e:
+            log.info("message effect rejected: %s", e)
+    return send(chat_id, *args, **kwargs)
+
+
+def react(chat_id, message_id, emoji):
+    try:
+        bot.set_message_reaction(chat_id, message_id, [types.ReactionTypeEmoji(emoji)] if emoji else [])
+    except Exception:
+        pass  # reactions can be disabled in a chat
+
+
 @contextmanager
 def chat_action(chat_id, action):
-    """Show 'sending file…' in the chat while work is running (instead of extra messages)."""
+    """Show 'sending file…' / 'typing…' in the chat while work is running."""
     done = threading.Event()
 
     def loop():
@@ -652,39 +735,156 @@ def chat_action(chat_id, action):
         done.set()
 
 
+def start_link(payload):
+    return f"https://t.me/{BOT_USERNAME}?start={payload}"
+
+
+# ---------- keyboards ----------
+
+def audio_keyboard(track, inline=False):
+    """Buttons under every audio: Lyrics · Similar · Share."""
+    kb = types.InlineKeyboardMarkup()
+    tid = track.get("id")
+    share = types.InlineKeyboardButton("↗ Share", switch_inline_query=f"{track['artist']} {track['title']}"[:200])
+    if inline:
+        # Inline messages live in other chats, so these open the bot instead.
+        row = [types.InlineKeyboardButton("Lyrics", url=start_link(f"ly_{tid}"))]
+        if tid:
+            row.append(types.InlineKeyboardButton("Similar", url=start_link(f"sim_{tid}")))
+        kb.row(*row)
+    else:
+        row = [types.InlineKeyboardButton("Lyrics", callback_data="ly")]
+        if tid:
+            row.append(types.InlineKeyboardButton("Similar", callback_data=f"sim:{tid}"))
+        kb.row(*row)
+    kb.row(share)
+    return kb
+
+
+def results_page(tracks, page, header=""):
+    pages = max(1, -(-len(tracks) // TRACKS_PER_PAGE))
+    page = min(max(page, 1), pages)
+    start = (page - 1) * TRACKS_PER_PAGE
+    count = f"{len(tracks)} track" + ("s" if len(tracks) != 1 else "")
+    lines = [header.rstrip(), f"<i>{count}</i>", ""]
+    for i, t in enumerate(tracks[start:start + TRACKS_PER_PAGE], start + 1):
+        lines.append(
+            f"<code>{i:02d}</code>  <b>{esc(shorten(t['title']))}</b> — {esc(shorten(t['artist'], 28))}"
+            f"  <i>{format_duration(t['duration'])}</i>"
+        )
+
+    kb = types.InlineKeyboardMarkup()
+    numbers = [
+        types.InlineKeyboardButton(str(i), callback_data=f"dl:{i - 1}")
+        for i in range(start + 1, min(start + TRACKS_PER_PAGE, len(tracks)) + 1)
+    ]
+    for row in range(0, len(numbers), 5):
+        kb.row(*numbers[row:row + 5])
+    if pages > 1:
+        nav = []
+        if page > 1:
+            nav.append(types.InlineKeyboardButton("‹", callback_data=f"pg:{page - 1}"))
+        nav.append(types.InlineKeyboardButton(f"{page} / {pages}", callback_data="noop"))
+        if page < pages:
+            nav.append(types.InlineKeyboardButton("›", callback_data=f"pg:{page + 1}"))
+        kb.row(*nav)
+    return "\n".join(lines), kb
+
+
+def send_results(chat_id, tracks, header, effect=None, empty_text="Nothing found."):
+    if not tracks:
+        bot.send_message(chat_id, empty_text)
+        return
+    text, kb = results_page(tracks, 1, header)
+    msg = with_effect(bot.send_message, chat_id, text, reply_markup=kb, link_preview_options=NO_PREVIEW,
+                      effect=effect)
+    _remember(chat_id, msg.message_id, tracks, header)
+
+
+def send_search(chat_id, query, header=None, effect=None):
+    header = header or f"🎧 <b>{esc(query)}</b>"
+    try:
+        with chat_action(chat_id, "typing"):
+            tracks = search_soundcloud(query)
+    except Exception:
+        log.exception("search failed")
+        bot.send_message(chat_id, "Search failed. Please try again later.")
+        return
+    send_results(chat_id, tracks, header, effect=effect, empty_text=f"Nothing found for <b>{esc(query)}</b>.")
+
+
+def send_similar(chat_id, track_id):
+    try:
+        with chat_action(chat_id, "typing"):
+            base = get_track(track_id)
+            tracks = related_tracks(track_id)
+    except Exception:
+        log.exception("related failed")
+        bot.send_message(chat_id, "Could not load similar tracks.")
+        return
+    header = f"🔁 <b>Similar to</b> {esc(base['title'])} — {esc(base['artist'])}"
+    send_results(chat_id, tracks, header, empty_text="No similar tracks found.")
+
+
+def send_lyrics(chat_id, artist="", title="", query="", reply_to=None):
+    with chat_action(chat_id, "typing"):
+        found = fetch_lyrics(artist, title, query)
+    if not found:
+        bot.send_message(chat_id, "Lyrics not found for this track.",
+                         reply_parameters=types.ReplyParameters(reply_to, allow_sending_without_reply=True)
+                         if reply_to else None)
+        return
+    lyrics, artist, title = found
+    head = f"📝 <b>{esc(title)}</b> — {esc(artist)}\n"
+    body = esc(lyrics)
+    if len(body) > 3900 - len(head):
+        body = body[: 3900 - len(head)].rsplit("\n", 1)[0] + "\n…"
+    bot.send_message(
+        chat_id, f"{head}<blockquote expandable>{body}</blockquote>",
+        reply_parameters=types.ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
+    )
+
+
+# ---------- sending audio ----------
+
+def upload_track(track, chat_id, reply_markup=None, disable_notification=False):
+    """Download into RAM and upload to `chat_id`. Returns the sent Message."""
+    if track["duration"] > MAX_TRACK_SECONDS:
+        raise RuntimeError("Track is longer than 20 minutes")
+    cover_job = SIDE_POOL.submit(fetch_cover, track.get("cover"))  # in parallel with the audio
+    data, ext = download_audio(track)
+    cover, thumb = cover_job.result()
+    data = tag_audio(data, ext, track, cover)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise RuntimeError("File is larger than 50 MB")
+    audio = io.BytesIO(data)  # straight from RAM to Telegram, no disk
+    audio.name = safe_filename(f"{track['artist']} - {track['title']}") + "." + ext
+    msg = bot.send_audio(
+        chat_id, audio, title=track["title"], performer=track["artist"],
+        duration=track["duration"] or None, thumbnail=thumb, caption=audio_caption(track),
+        reply_markup=reply_markup, disable_notification=disable_notification,
+    )
+    if msg.audio:
+        cache_set("tgfile2:" + track["url"], msg.audio.file_id)
+    return msg
+
+
 def send_track(chat_id, track):
     """Send the track. Returns "ok", "protected" or "error"."""
+    kb = audio_keyboard(track)
     cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
     if cached_id:
         try:
-            bot.send_audio(chat_id, cached_id, caption=audio_caption(track))
+            bot.send_audio(chat_id, cached_id, caption=audio_caption(track), reply_markup=kb)
             return "ok"
         except Exception:
             log.info("cached file_id expired, downloading again")
 
-    if track["duration"] > MAX_TRACK_SECONDS:
-        bot.send_message(chat_id, "This track is too long to send (max 20 minutes).")
-        return "error"
-
     started = time.monotonic()
     try:
         with chat_action(chat_id, "upload_document"):
-            cover_job = SIDE_POOL.submit(fetch_cover, track.get("cover"))  # in parallel with the audio
-            data, ext = download_audio(track)
-            cover, thumb = cover_job.result()
-            data = tag_audio(data, ext, track, cover)
-            if len(data) > MAX_UPLOAD_BYTES:
-                raise RuntimeError("File is larger than 50 MB")
-            audio = io.BytesIO(data)  # straight from RAM to Telegram, no disk
-            audio.name = safe_filename(f"{track['artist']} - {track['title']}") + "." + ext
-            msg = bot.send_audio(
-                chat_id, audio, title=track["title"], performer=track["artist"],
-                duration=track["duration"] or None, thumbnail=thumb,
-                caption=audio_caption(track),
-            )
+            upload_track(track, chat_id, reply_markup=kb)
         log.info("sent %s in %.1fs", track["url"], time.monotonic() - started)
-        if msg.audio:
-            cache_set("tgfile2:" + track["url"], msg.audio.file_id)
         return "ok"
     except ProtectedTrackError as e:
         log.info("protected track %s: %s", track["url"], e)
@@ -696,60 +896,189 @@ def send_track(chat_id, track):
         return "error"
 
 
+def file_id_for_inline(track, user_id):
+    """Get a Telegram file_id for a track (needed to put audio into an inline message)."""
+    cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
+    if cached_id:
+        return cached_id
+    target = STORAGE_CHAT_ID or user_id
+    msg = upload_track(track, target, disable_notification=True)
+    if not STORAGE_CHAT_ID:
+        try:
+            bot.delete_message(target, msg.message_id)  # file_id stays valid after deletion
+        except Exception:
+            pass
+    return msg.audio.file_id
+
+
+# ---------- song recognition ----------
+
+def shazam_card(result):
+    lines = [f"<b>{esc(result['title'])}</b>", esc(result["artist"])]
+    details = [(k, result.get(k.lower())) for k in ("Album", "Released", "Genre")]
+    details = [f"{k}: {esc(v)}" for k, v in details if v]
+    if details:
+        lines.append("<blockquote>" + "\n".join(details) + "</blockquote>")
+    return "\n".join(lines)
+
+
 def handle_identify(message, file_id, file_unique_id, file_size):
     chat_id = message.chat.id
     cached = cache_get("shazam:" + file_unique_id)
     if cached is None:
         if file_size and file_size > 20 * 1024 * 1024:
-            bot.reply_to(message, "❌ File is too big (Telegram bots can download up to 20 MB).")
+            bot.reply_to(message, "This file is too big — bots can download up to 20 MB.")
             return
+        react(chat_id, message.message_id, "👀")
         try:
             with chat_action(chat_id, "typing"), ram_tempdir() as d:
                 path = os.path.join(d, "input")
                 with open(path, "wb") as f:
                     f.write(bot.download_file(bot.get_file(file_id).file_path))
                 result = identify(path, use_gpu=BOT_USE_GPU)
-        except Exception as e:
+        except Exception:
             log.exception("identify failed")
-            bot.reply_to(message, f"Could not process audio: {html.escape(str(e))}")
+            react(chat_id, message.message_id, None)
+            bot.reply_to(message, "Could not process this audio. Please try another recording.")
             return
         cached = result or {}
         cache_set("shazam:" + file_unique_id, cached)
 
     if not cached:
-        bot.reply_to(message, "😕 Could not identify this track. Try a longer or clearer recording.")
+        react(chat_id, message.message_id, "🤔")
+        bot.reply_to(message, "Couldn't recognise this one. Try a longer or clearer recording.")
         return
-    header = f"<b>{html.escape(cached['artist'])} — {html.escape(cached['title'])}</b>\n\n"
-    send_search(chat_id, f"{cached['artist']} {cached['title']}", header=header)
+
+    react(chat_id, message.message_id, "🔥")
+    card = shazam_card(cached)
+    reply = types.ReplyParameters(message.message_id, allow_sending_without_reply=True)
+    try:
+        if cached.get("cover"):
+            with_effect(bot.send_photo, chat_id, cached["cover"], caption=card, reply_parameters=reply,
+                        effect=EFFECT_FIRE)
+        else:
+            with_effect(bot.send_message, chat_id, card, reply_parameters=reply, effect=EFFECT_FIRE)
+    except Exception:
+        bot.send_message(chat_id, card)
+    send_search(chat_id, f"{cached['artist']} {cached['title']}",
+                header=f"🎧 <b>{esc(cached['title'])}</b> — {esc(cached['artist'])}")
 
 
-HELP_TEXT = (
-    "🎵 <b>Music Bot</b>\n\n"
-    "• Send a song name — I'll search SoundCloud\n"
-    "• Send an audio file, voice message or video note — I'll identify the song\n\n"
-    "<b>Commands</b>\n"
-    "/search &lt;query&gt; — search SoundCloud\n"
-    "/cache — cache status\n"
-    "/help — this message"
-)
+# ---------- texts ----------
+
+def welcome_text():
+    return (
+        "<b>Hi! I'm your music assistant.</b>\n\n"
+        "Send me a <b>song or artist name</b> and I'll find it.\n"
+        "Send a <b>voice message</b> or audio and I'll tell you what's playing.\n\n"
+        "Open /help to see everything I can do."
+    )
+
+
+def help_text():
+    me = f"@{BOT_USERNAME}" if BOT_USERNAME else "the bot"
+    return (
+        "<b>📖 Help</b>\n\n"
+        "<b>🔎 Search</b>\n"
+        "Send a song or artist name — or use /search <i>query</i>. "
+        "Tap a number to get the track with cover art.\n\n"
+        "<b>🎙 Recognise a song</b>\n"
+        "Send a voice message, audio file or video note. "
+        "I'll show the song, album and year, then the full track.\n\n"
+        "<b>💬 Inline mode</b>\n"
+        f"In any chat type <code>{esc(me)} song name</code> and pick a track — "
+        "it's sent right there, no need to leave the conversation.\n\n"
+        "<b>🎵 Under every track</b>\n"
+        "<b>Lyrics</b> — full song text\n"
+        "<b>Similar</b> — tracks with the same vibe\n"
+        "<b>Share</b> — send it to a friend\n\n"
+        "<b>Commands</b>\n"
+        "/search <i>query</i> — find music\n"
+        "/lyrics <i>song</i> — get lyrics\n"
+        "/help — this page\n"
+        "<blockquote expandable><b>Tips</b>\n"
+        "• Artist + title gives the most accurate results: <i>Adele Hello</i>\n"
+        "• For recognition, 5–15 seconds of clear sound is enough\n"
+        "• Tracks you've already received come back instantly\n"
+        "• Protected tracks that can't be sent are hidden automatically</blockquote>"
+    )
+
+
+def help_keyboard():
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton("🔎 Try inline search", switch_inline_query_current_chat=""))
+    kb.row(types.InlineKeyboardButton("↗ Share the bot", switch_inline_query=""))
+    return kb
+
+
+def setup_bot_profile():
+    """Command menu + description (description only if the owner hasn't set one)."""
+    try:
+        bot.set_my_commands([
+            types.BotCommand("search", "Find music"),
+            types.BotCommand("lyrics", "Get song lyrics"),
+            types.BotCommand("help", "What I can do"),
+        ])
+        if not (bot.get_my_description().description or "").strip():
+            bot.set_my_description(
+                "Find any song by name, recognise music from a voice message, read lyrics "
+                "and share tracks in any chat with inline mode.")
+        if not (bot.get_my_short_description().short_description or "").strip():
+            bot.set_my_short_description("Search, recognise and share music. Lyrics included.")
+    except Exception as e:
+        log.warning("could not set bot profile: %s", e)
+
+
+# ---------- handlers ----------
 
 if bot:
 
-    @bot.message_handler(commands=["start", "help"])
+    @bot.message_handler(commands=["start"])
+    def cmd_start(message):
+        payload = message.text.partition(" ")[2].strip()
+        chat_id = message.chat.id
+        if payload.startswith("ly_"):
+            try:
+                t = get_track(payload[3:])
+                send_lyrics(chat_id, t["artist"], t["title"])
+            except Exception:
+                bot.send_message(chat_id, "Lyrics not found for this track.")
+            return
+        if payload.startswith("sim_"):
+            send_similar(chat_id, payload[4:])
+            return
+        with_effect(bot.send_message, chat_id, welcome_text(), reply_markup=help_keyboard(), effect=EFFECT_PARTY)
+
+    @bot.message_handler(commands=["help"])
     def cmd_help(message):
-        bot.send_message(message.chat.id, HELP_TEXT)
+        bot.send_message(message.chat.id, help_text(), reply_markup=help_keyboard(),
+                         link_preview_options=NO_PREVIEW)
 
     @bot.message_handler(commands=["search"])
     def cmd_search(message):
         query = message.text.partition(" ")[2].strip()
         if not query:
-            bot.reply_to(message, "Usage: /search &lt;song name or artist&gt;")
+            bot.reply_to(message, "Send it like this: <code>/search Adele Hello</code>")
             return
         send_search(message.chat.id, query)
 
+    @bot.message_handler(commands=["lyrics"])
+    def cmd_lyrics(message):
+        query = message.text.partition(" ")[2].strip()
+        replied = message.reply_to_message
+        if not query and replied and replied.audio:
+            send_lyrics(message.chat.id, replied.audio.performer or "", replied.audio.title or "",
+                        reply_to=message.message_id)
+            return
+        if not query:
+            bot.reply_to(message, "Send it like this: <code>/lyrics Adele Hello</code>\n"
+                                  "or reply <code>/lyrics</code> to a track.")
+            return
+        send_lyrics(message.chat.id, query=query, reply_to=message.message_id)
+
     @bot.message_handler(commands=["cache"])
     def cmd_cache(message):
-        bot.send_message(message.chat.id, f"📊 Cache entries: <b>{cache_size()}</b>")
+        bot.send_message(message.chat.id, f"Cache entries: <b>{cache_size()}</b>")
 
     @bot.message_handler(content_types=["audio", "voice", "video_note"])
     def on_audio(message):
@@ -767,13 +1096,92 @@ if bot:
     @bot.message_handler(content_types=["text"])
     def on_text(message):
         if message.text.startswith("/"):
-            bot.reply_to(message, "Unknown command. Send /help")
+            bot.reply_to(message, "Unknown command — see /help")
+            return
+        if message.via_bot:  # an inline result the user just sent
             return
         send_search(message.chat.id, message.text.strip())
 
+    # ----- inline mode: @bot query in any chat -----
+
+    @bot.inline_handler(func=lambda q: True)
+    def on_inline(query):
+        text = query.query.strip()
+        if len(text) < 2:
+            bot.answer_inline_query(query.id, [], cache_time=5, button=types.InlineQueryResultsButton(
+                "Type a song or artist name…", start_parameter="inline"))
+            return
+        try:
+            tracks = search_soundcloud(text)[:20]
+        except Exception:
+            log.exception("inline search failed")
+            bot.answer_inline_query(query.id, [], cache_time=5)
+            return
+        results = []
+        for t in tracks:
+            file_id = cache_get("tgfile2:" + t["url"], ttl=None)
+            if file_id:  # already uploaded once -> instant
+                results.append(types.InlineQueryResultCachedAudio(
+                    id=f"c{t['id']}", audio_file_id=file_id, caption=audio_caption(t), parse_mode="HTML",
+                    reply_markup=audio_keyboard(t, inline=True)))
+            else:
+                loading = types.InlineKeyboardMarkup()
+                loading.row(types.InlineKeyboardButton("Loading…", callback_data="noop"))
+                results.append(types.InlineQueryResultArticle(
+                    id=f"t{t['id']}", title=t["title"],
+                    description=f"{t['artist']} · {format_duration(t['duration'])}",
+                    thumbnail_url=(t.get("cover") or "").replace("-t500x500.", "-t300x300.") or None,
+                    input_message_content=types.InputTextMessageContent(
+                        f"🎧 <b>{esc(t['title'])}</b> — {esc(t['artist'])}\n<i>Loading…</i>", parse_mode="HTML"),
+                    reply_markup=loading))
+        bot.answer_inline_query(query.id, results, cache_time=60, button=types.InlineQueryResultsButton(
+            "Open the bot", start_parameter="inline"))
+
+    @bot.chosen_inline_handler(func=lambda r: True)
+    def on_inline_chosen(result):
+        """Replace the 'Loading…' message with the real audio (needs /setinlinefeedback in BotFather)."""
+        if not result.result_id.startswith("t") or not result.inline_message_id:
+            return
+        try:
+            track = get_track(result.result_id[1:])
+            file_id = file_id_for_inline(track, result.from_user.id)
+            bot.edit_message_media(
+                types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
+                inline_message_id=result.inline_message_id, reply_markup=audio_keyboard(track, inline=True))
+        except Exception as e:
+            log.warning("inline upload failed: %s", e)
+            if isinstance(e, ProtectedTrackError):
+                text = "This track is protected and can't be sent."
+            elif not STORAGE_CHAT_ID and "403" in str(e):
+                text = f"Open @{BOT_USERNAME} and press Start once, then try again."
+            else:
+                text = "Couldn't load this track."
+            try:
+                bot.edit_message_text(text, inline_message_id=result.inline_message_id)
+            except Exception:
+                pass
+
+    # ----- buttons -----
+
     @bot.callback_query_handler(func=lambda c: True)
     def on_callback(call):
+        kind, _, value = (call.data or "").partition(":")
+        if kind == "noop" or call.message is None:
+            bot.answer_callback_query(call.id)
+            return
         chat_id, message_id = call.message.chat.id, call.message.message_id
+
+        if kind == "ly":
+            bot.answer_callback_query(call.id)
+            audio = call.message.audio
+            if audio:
+                send_lyrics(chat_id, audio.performer or "", audio.title or "", reply_to=message_id)
+            return
+        if kind == "sim":
+            bot.answer_callback_query(call.id)
+            send_similar(chat_id, value)
+            return
+
         session = _recall(chat_id, message_id)
         if session is None:
             bot.answer_callback_query(call.id, "These results expired. Search again.")
@@ -782,17 +1190,15 @@ if bot:
 
         def redraw(page):
             if not tracks:
-                bot.edit_message_text(header + "No downloadable tracks left.", chat_id, message_id)
+                bot.edit_message_text(header + "\n\nNo downloadable tracks left.", chat_id, message_id)
                 return
-            text, kb = results_page(tracks, page)
+            text, kb = results_page(tracks, page, header)
             try:
-                bot.edit_message_text(header + text, chat_id, message_id, reply_markup=kb,
-                                      disable_web_page_preview=True)
+                bot.edit_message_text(text, chat_id, message_id, reply_markup=kb, link_preview_options=NO_PREVIEW)
             except apihelper.ApiTelegramException as e:
                 if "message is not modified" not in str(e):
                     raise
 
-        kind, _, value = call.data.partition(":")
         if kind == "pg":
             bot.answer_callback_query(call.id)
             redraw(int(value))
@@ -820,13 +1226,17 @@ if bot:
 
 
 def run_bot():
-    global bot_status
+    global bot_status, BOT_USERNAME
     while True:
         try:
             me = bot.get_me()
+            BOT_USERNAME = me.username
             bot_status = f"✅ Telegram bot **@{me.username}** is running."
             log.info("🚀 Bot @%s started (long polling)", me.username)
-            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
+            SIDE_POOL.submit(setup_bot_profile)
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True,
+                                 allowed_updates=["message", "callback_query", "inline_query",
+                                                  "chosen_inline_result"])
         except Exception as e:
             hint = "" if TELEGRAM_API_URL else " Hugging Face blocks api.telegram.org — set the `TELEGRAM_API_URL` secret (see README)."
             bot_status = f"❌ Cannot reach Telegram: `{e}`.{hint}"
