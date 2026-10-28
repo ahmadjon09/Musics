@@ -1,3 +1,5 @@
-numpy>=1.24.0
-torch>=2.1.0
-ffmpeg-python>=0.2.0
+torch==2.9.1
+numpy
+shazamio==0.9.0
+pyTelegramBotAPI==4.37.1
+yt-dlp
