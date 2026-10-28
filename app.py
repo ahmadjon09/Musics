@@ -28,7 +28,7 @@ import wave
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from PIL import Image
 
@@ -81,6 +81,7 @@ MAX_GETFILE_BYTES = 20 * 1024 * 1024  # ...and download files up to 20 MB
 # Without it the bot falls back to yt-dlp.
 COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
+YTDLP_COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "").strip()
 if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
     COBALT_API_URL += "/"
 
@@ -615,7 +616,9 @@ def media_kind(name="", content_type=""):
     ext, ct = _ext(name), (content_type or "").lower()
     if ext == "gif" or ct == "image/gif":
         return "animation"
-    if ext in VIDEO_EXT or ct.startswith("video/"):
+    if ct.startswith("image/"):
+        return "photo"
+    if ct.startswith("video/") or ext in VIDEO_EXT:
         return "video"
     if ext in PHOTO_EXT or ct.startswith("image/"):
         return "photo"
@@ -683,15 +686,18 @@ def _media_cobalt(url):
         data = cobalt_request(url, videoQuality=quality)
         status = data.get("status")
         if status in ("tunnel", "redirect"):
-            name = data.get("filename") or "video.mp4"
+            name = data.get("filename") or "download"
             try:
                 blob, ctype = fetch_limited(data["url"])
             except TooBigError:
-                if media_kind(name) != "video":
+                if _ext(name) and media_kind(name) != "video":
                     raise
                 log.info("%sp is over 50 MB, trying lower quality", quality)
                 continue
-            return {"items": [media_item(media_kind(name, ctype), blob, name)], "title": None}
+            kind = media_kind(name, ctype)
+            if not _ext(name):
+                name += {"photo": ".jpg", "video": ".mp4", "animation": ".gif", "audio": ".mp3"}.get(kind, "")
+            return {"items": [media_item(kind, blob, name)], "title": None}
         if status == "picker":
             entries = [p for p in data.get("picker") or [] if p.get("url")][:MAX_CAROUSEL_ITEMS]
             items = [i for i in MEDIA_POOL.map(_fetch_picker_entry, range(1, len(entries) + 1), entries) if i]
@@ -719,6 +725,35 @@ def _ytdlp_error(e):
     return None
 
 
+def _pinterest_photo(url, opts):
+    """Pinterest image pins have thumbnails but no video formats in yt-dlp."""
+    host = (urlparse(url).hostname or "").lower()
+    if not (host == "pin.it" or host == "pinterest.com" or host.endswith(".pinterest.com")
+            or re.fullmatch(r"(?:www\.)?pinterest\.[a-z.]+", host)):
+        return None
+    probe_opts = {**opts, "skip_download": True, "ignore_no_formats_error": True}
+    with yt_dlp.YoutubeDL(probe_opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    # Never substitute a video pin's thumbnail for the video itself.
+    if info.get("formats") or info.get("url") or info.get("entries"):
+        return None
+    thumbs = [t for t in info.get("thumbnails") or [] if t.get("url")]
+    thumbs.sort(key=lambda t: (t.get("width") or 0) * (t.get("height") or 0), reverse=True)
+    for thumb in thumbs:
+        try:
+            blob, ctype = fetch_limited(thumb["url"])
+            if not ctype.lower().startswith("image/"):
+                continue
+            ext = _ext(thumb["url"])
+            return {"items": [media_item("photo", blob, "pinterest." + (ext if ext in PHOTO_EXT else "jpg"))],
+                    "title": info.get("title")}
+        except TooBigError:
+            raise
+        except Exception as e:
+            log.info("Pinterest image failed: %s", e)
+    return None
+
+
 def _media_ytdlp(url):
     with ram_tempdir() as d:
         opts = {
@@ -733,7 +768,13 @@ def _media_ytdlp(url):
             "match_filter": yt_dlp.utils.match_filter_func("!is_live & duration <=? 3600"),
             "socket_timeout": 20,
             "retries": 2,
+            "js_runtimes": {"node": {}},
         }
+        if YTDLP_COOKIE_FILE:
+            opts["cookiefile"] = YTDLP_COOKIE_FILE
+        photo = _pinterest_photo(url, opts)
+        if photo:
+            return photo
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True) or {}
         files = sorted(f for f in glob.glob(os.path.join(d, "*"))
@@ -806,7 +847,10 @@ def download_media_audio(url):
             "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "format": "bestaudio/best",
             "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
+            "js_runtimes": {"node": {}},
         }
+        if YTDLP_COOKIE_FILE:
+            opts["cookiefile"] = YTDLP_COOKIE_FILE
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.extract_info(url, download=True)

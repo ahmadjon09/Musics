@@ -47,6 +47,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately — so the user must have pressed Start in the bot once. Recommended. |
 | `COBALT_API_URL` | no | Your own cobalt instance for link downloads, e.g. `https://<user>-cobalt.hf.space/`. Without it the bot uses yt-dlp (fewer sites, no carousels). |
 | `COBALT_API_KEY` | no | API key of that instance (sent as `Authorization: Api-Key …`) |
+| `YTDLP_COOKIE_FILE` | no | Path to a private Netscape-format cookies file for yt-dlp, where permitted by the site. Do not commit cookies to the repository. |
 
 ### Link downloads (cobalt)
 
@@ -54,7 +55,11 @@ The public `api.cobalt.tools` is protected and not allowed for other projects, s
 own instance — the [`cobalt-space/`](cobalt-space/) folder is a ready Hugging Face Docker Space
 (free CPU is enough; setup steps are in its README). Then set `COBALT_API_URL` and
 `COBALT_API_KEY` in this Space. Telegram limits bots to 50 MB uploads, so long videos are sent
-in 720p → 480p → 360p, whichever fits.
+in 720p → 480p → 360p, whichever fits. Photo carousels require a working cobalt instance;
+yt-dlp alone does not support all image posts. Pinterest image pins also have a yt-dlp fallback.
+YouTube extraction requires a current yt-dlp, its EJS components and a supported Node.js runtime
+(Node 20 or newer); rebuild the Space after updating dependencies. Some posts may still require
+cookies, be private, or be blocked by the source site; a runtime alone cannot bypass those restrictions.
 
 ### BotFather settings (for inline mode)
 
@@ -87,7 +92,7 @@ Deploy it and put the worker URL (without a trailing slash) into the `TELEGRAM_A
 ## Local run
 
 ```bash
-sudo apt install ffmpeg
+sudo apt install ffmpeg nodejs  # Node.js 20 or newer
 pip install -r requirements.txt spaces gradio==6.31.0
 BOT_TOKEN=... python app.py
 ```
