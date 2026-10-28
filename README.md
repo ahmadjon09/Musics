@@ -14,10 +14,13 @@ pinned: false
 
 Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 
-- 🔍 SoundCloud search and MP3 download (`yt-dlp`)
+- 🔍 SoundCloud search via the SoundCloud API (one request, ~0.3 s)
+- ⚡ Fast downloads: HLS segments are fetched in parallel into RAM, tagged in memory
+  (title, artist, album art) and sent to Telegram straight from memory — no disk, no re-encoding
 - 🎧 Song identification from audio, voice messages and video notes (`shazamio`)
-- ⚡ GPU audio pre-processing for identification (`@spaces.GPU`)
-- 📦 JSON cache for searches, identifications and Telegram `file_id`s
+- 🟢 ZeroGPU: `@spaces.GPU` audio pre-processing in the Gradio "Identify" tab
+  (the bot uses the CPU version by default, set `BOT_USE_GPU=1` to change)
+- 📦 Cache for searches, identifications and Telegram `file_id`s (repeat requests are instant)
 
 ## Space settings
 
