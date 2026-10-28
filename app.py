@@ -1,7 +1,8 @@
 """Musics — Telegram music bot + Gradio UI, running on Hugging Face ZeroGPU.
 
 * SoundCloud search and download (yt-dlp)
-* Song identification from audio / voice messages (ShazamIO)
+* Song identification from audio / voice messages / videos (ShazamIO)
+* Video / photo / carousel downloads from links (self-hosted cobalt, yt-dlp fallback)
 * GPU audio pre-processing for identification (`@spaces.GPU`, ZeroGPU)
 * JSON file cache (search results, identifications, Telegram file_ids)
 """
@@ -11,6 +12,7 @@ import spaces  # noqa: I001
 
 import asyncio
 import glob
+import hashlib
 import html
 import io
 import json
@@ -69,6 +71,15 @@ SEARCH_LIMIT = 20
 TRACKS_PER_PAGE = 10
 MAX_TRACK_SECONDS = 20 * 60
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # Telegram bots can send files up to 50 MB
+MAX_GETFILE_BYTES = 20 * 1024 * 1024  # ...and download files up to 20 MB
+
+# Media downloader: your own cobalt instance (https://github.com/imputnet/cobalt), e.g.
+# https://cobalt.example.com/ — the public api.cobalt.tools does not allow other projects.
+# Without it the bot falls back to yt-dlp.
+COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
+COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
+if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
+    COBALT_API_URL += "/"
 
 # ==========================================
 # FILE CACHE
@@ -535,6 +546,276 @@ def fetch_lyrics(artist="", title="", query=""):
 
 
 # ==========================================
+# MEDIA DOWNLOADER — cobalt (self-hosted) with a yt-dlp fallback
+# ==========================================
+# Videos, photos and carousels from TikTok, Instagram, YouTube, X, Facebook, Reddit,
+# Pinterest, Threads, VK... Everything is downloaded into RAM and capped at the
+# 50 MB bot upload limit.
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+MAX_CAROUSEL_ITEMS = 30
+MEDIA_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="media")
+
+web = requests.Session()  # no SoundCloud Origin/Referer headers
+web.headers["User-Agent"] = http.headers["User-Agent"]
+web.mount("https://", requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=32, max_retries=2))
+
+VIDEO_EXT = {"mp4", "m4v", "mov", "webm", "mkv"}
+PHOTO_EXT = {"jpg", "jpeg", "png", "webp"}
+AUDIO_EXT = {"mp3", "m4a", "ogg", "opus", "wav", "aac", "flac"}
+
+
+class MediaError(Exception):
+    """Download error with a message that can be shown to the user as is."""
+
+
+class TooBigError(MediaError):
+    def __init__(self):
+        super().__init__("This file is larger than 50 MB — Telegram doesn't let bots send it.")
+
+
+# part of a cobalt error code -> message for the user
+COBALT_MESSAGES = [
+    ("private", "This post is private."),
+    ("age", "This post is age-restricted."),
+    ("too_long", "This video is too long."),
+    ("unavailable", "This content is unavailable or was deleted."),
+    ("empty", "There is nothing to download in this post."),
+    ("link.unsupported", "This site isn't supported."),
+    ("service.disabled", "This site isn't supported."),
+    ("link.invalid", "This link doesn't look right."),
+    ("rate_exceeded", "Too many requests right now — try again in a minute."),
+]
+
+
+class CobaltError(MediaError):
+    def __init__(self, code):
+        self.code = code
+        text = next((m for part, m in COBALT_MESSAGES if part in code), None)
+        super().__init__(text or "Couldn't download from this link.")
+
+
+def find_url(text):
+    m = URL_RE.search(text or "")
+    return m.group(0).rstrip(").,!?»\u201d") if m else None
+
+
+def _ext(name):
+    name = (name or "").split("?")[0].lower()
+    return name.rsplit(".", 1)[-1] if "." in name else ""
+
+
+def media_kind(name="", content_type=""):
+    ext, ct = _ext(name), (content_type or "").lower()
+    if ext == "gif" or ct == "image/gif":
+        return "animation"
+    if ext in VIDEO_EXT or ct.startswith("video/"):
+        return "video"
+    if ext in PHOTO_EXT or ct.startswith("image/"):
+        return "photo"
+    if ext in AUDIO_EXT or ct.startswith("audio/"):
+        return "audio"
+    return "document"
+
+
+def media_item(kind, data, name):
+    return {"kind": kind, "data": data, "name": name}
+
+
+def fetch_limited(url, limit=MAX_UPLOAD_BYTES):
+    """Stream a file into RAM; raise TooBigError past `limit`. Returns (bytes, content_type)."""
+    with web.get(url, stream=True, timeout=(15, 90)) as r:
+        r.raise_for_status()
+        if int(r.headers.get("Content-Length") or 0) > limit:
+            raise TooBigError()
+        if int(r.headers.get("Estimated-Content-Length") or 0) > limit * 1.15:  # cobalt tunnels
+            raise TooBigError()
+        buf = bytearray()
+        for chunk in r.iter_content(256 * 1024):
+            buf += chunk
+            if len(buf) > limit:
+                raise TooBigError()
+        return bytes(buf), r.headers.get("Content-Type", "")
+
+
+def cobalt_request(url, **options):
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if COBALT_API_KEY:
+        headers["Authorization"] = f"Api-Key {COBALT_API_KEY}"
+    body = {"url": url, "videoQuality": "720", "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
+    body.update(options)
+    r = web.post(COBALT_API_URL, json=body, headers=headers, timeout=(10, 60))
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(f"cobalt returned HTTP {r.status_code}") from None
+    if data.get("status") == "error":
+        raise CobaltError((data.get("error") or {}).get("code") or "error.unknown")
+    return data
+
+
+PICKER_KINDS = {"photo": "photo", "video": "video", "gif": "animation"}
+PICKER_EXT = {"photo": "jpg", "video": "mp4", "animation": "mp4"}
+
+
+def _fetch_picker_entry(index, entry):
+    kind = PICKER_KINDS.get(entry.get("type"), "photo")
+    try:
+        data, ctype = fetch_limited(entry["url"])
+    except Exception as e:  # skip one broken / too big slide, keep the rest
+        log.info("carousel item %d skipped: %s", index, e)
+        return None
+    if kind == "photo" and ctype.startswith("video/"):
+        kind = "video"
+    ext = _ext(entry["url"])
+    ext = ext if ext in PHOTO_EXT | VIDEO_EXT else PICKER_EXT[kind]
+    return media_item(kind, data, f"{index:02d}.{ext}")
+
+
+def _media_cobalt(url):
+    for quality in ("720", "480", "360"):
+        data = cobalt_request(url, videoQuality=quality)
+        status = data.get("status")
+        if status in ("tunnel", "redirect"):
+            name = data.get("filename") or "video.mp4"
+            try:
+                blob, ctype = fetch_limited(data["url"])
+            except TooBigError:
+                if media_kind(name) != "video":
+                    raise
+                log.info("%sp is over 50 MB, trying lower quality", quality)
+                continue
+            return {"items": [media_item(media_kind(name, ctype), blob, name)], "title": None}
+        if status == "picker":
+            entries = [p for p in data.get("picker") or [] if p.get("url")][:MAX_CAROUSEL_ITEMS]
+            items = [i for i in MEDIA_POOL.map(_fetch_picker_entry, range(1, len(entries) + 1), entries) if i]
+            if data.get("audio"):  # TikTok photo slideshows come with their sound
+                try:
+                    blob, _ = fetch_limited(data["audio"])
+                    items.append(media_item("audio", blob, data.get("audioFilename") or "audio.mp3"))
+                except Exception as e:
+                    log.info("slideshow audio skipped: %s", e)
+            if not items:
+                raise MediaError("Couldn't download anything from this post.")
+            return {"items": items, "title": None}
+        raise RuntimeError(f"unexpected cobalt status: {status}")
+    raise TooBigError()
+
+
+def _ytdlp_error(e):
+    text = str(e)
+    if "Unsupported URL" in text:
+        return MediaError("This site isn't supported.")
+    if "Private" in text or "private" in text:
+        return MediaError("This post is private.")
+    if "Sign in" in text or "login" in text.lower():
+        return MediaError("This post needs a login to view, so I can't download it.")
+    return None
+
+
+def _media_ytdlp(url):
+    with ram_tempdir() as d:
+        opts = {
+            "quiet": True, "no_warnings": True, "noprogress": True,
+            "outtmpl": os.path.join(d, "%(autonumber)03d.%(ext)s"),
+            # H.264 MP4 up to 720p plays everywhere in Telegram
+            "format": ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/b[height<=720][ext=mp4]/"
+                       "bv*[height<=720]+ba/b[height<=720]/b"),
+            "merge_output_format": "mp4",
+            "max_filesize": MAX_UPLOAD_BYTES,
+            "playlistend": 10,
+            "match_filter": yt_dlp.utils.match_filter_func("!is_live & duration <=? 3600"),
+            "socket_timeout": 20,
+            "retries": 2,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True) or {}
+        files = sorted(f for f in glob.glob(os.path.join(d, "*"))
+                       if not f.endswith((".part", ".ytdl", ".json", ".temp")))
+        if not files:
+            formats = info.get("requested_formats") or [info]
+            size = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in formats)
+            if size > MAX_UPLOAD_BYTES:
+                raise TooBigError()
+            raise MediaError("Couldn't download from this link.")
+        items = []
+        for path in files:
+            if os.path.getsize(path) > MAX_UPLOAD_BYTES:
+                continue
+            with open(path, "rb") as f:
+                items.append(media_item(media_kind(path), f.read(), os.path.basename(path)))
+        if not items:
+            raise TooBigError()
+        return {"items": items, "title": info.get("title")}
+
+
+def download_media(url):
+    """Download a post. Returns {"items": [{"kind", "data", "name"}], "title"}."""
+    cobalt_error = None
+    if COBALT_API_URL:
+        try:
+            return _media_cobalt(url)
+        except TooBigError:
+            raise
+        except Exception as e:
+            log.warning("cobalt failed for %s: %s", url, e)
+            cobalt_error = e
+    try:
+        return _media_ytdlp(url)
+    except MediaError:
+        raise
+    except Exception as e:
+        log.warning("yt-dlp failed for %s: %s", url, e)
+        if isinstance(cobalt_error, MediaError):
+            raise cobalt_error from e
+        raise _ytdlp_error(e) or MediaError(
+            "Couldn't download from this link. Make sure the post is public.") from e
+
+
+def to_mp3(data):
+    """Extract the soundtrack of any audio/video file as MP3 (in RAM)."""
+    with ram_tempdir() as d:
+        src, dst = os.path.join(d, "input"), os.path.join(d, "audio.mp3")
+        with open(src, "wb") as f:
+            f.write(data)
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, "-vn", "-ac", "2",
+                        "-c:a", "libmp3lame", "-b:a", "192k", dst], check=True, capture_output=True)
+        with open(dst, "rb") as f:
+            return f.read()
+
+
+def download_media_audio(url):
+    """Only the sound of a post, as MP3 bytes."""
+    if COBALT_API_URL:
+        try:
+            data = cobalt_request(url, downloadMode="audio", audioFormat="mp3", audioBitrate="192",
+                                  tiktokFullAudio=True)
+            if data.get("status") in ("tunnel", "redirect"):
+                return fetch_limited(data["url"])[0]
+            if data.get("status") == "picker" and data.get("audio"):
+                return fetch_limited(data["audio"])[0]
+        except Exception as e:
+            log.warning("cobalt audio failed for %s: %s", url, e)
+    with ram_tempdir() as d:
+        opts = {
+            "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+            "outtmpl": os.path.join(d, "audio.%(ext)s"), "format": "bestaudio/best",
+            "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(url, download=True)
+        except Exception as e:
+            raise _ytdlp_error(e) or MediaError("Couldn't get the audio from this link.") from e
+        files = [f for f in glob.glob(os.path.join(d, "audio.*")) if not f.endswith(".part")]
+        if not files:
+            raise MediaError("Couldn't get the audio from this link.")
+        with open(files[0], "rb") as f:
+            data = f.read()
+    return data if files[0].endswith(".mp3") else to_mp3(data)
+
+
+# ==========================================
 # AUDIO + ZeroGPU PRE-PROCESSING
 # ==========================================
 
@@ -647,7 +928,14 @@ if TELEGRAM_API_URL:
 # Without it the file is uploaded to the user's own chat with the bot and deleted right away.
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip() or None
 
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16) if BOT_TOKEN else None
+class _LogExceptions(telebot.ExceptionHandler):
+    def handle(self, exception):
+        log.error("handler error", exc_info=exception)
+        return True
+
+
+bot = (telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16, exception_handler=_LogExceptions())
+       if BOT_TOKEN else None)
 bot_status = "⚠️ `BOT_TOKEN` secret is not set — Telegram bot is disabled."
 BOT_USERNAME = ""
 
@@ -735,17 +1023,60 @@ def chat_action(chat_id, action):
         done.set()
 
 
+@contextmanager
+def status_emoji(chat_id, emoji, reply_to=None):
+    """A standalone emoji (🔍 searching / ⌛ downloading) that disappears when the work is done."""
+    msg = None
+    try:
+        msg = bot.send_message(chat_id, emoji, disable_notification=True,
+                               reply_parameters=types.ReplyParameters(reply_to, allow_sending_without_reply=True)
+                               if reply_to else None)
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        if msg:
+            try:
+                bot.delete_message(chat_id, msg.message_id)
+            except Exception:
+                pass
+
+
+def reply_params(message_id):
+    return types.ReplyParameters(message_id, allow_sending_without_reply=True) if message_id else None
+
+
 def start_link(payload):
     return f"https://t.me/{BOT_USERNAME}?start={payload}"
 
 
 # ---------- keyboards ----------
 
+class SwitchInlineButton(types.InlineKeyboardButton):
+    """Inline-switch button that keeps an empty query.
+
+    telebot drops `switch_inline_query=""` when serialising, which turns the button into a
+    plain text button and Telegram rejects the whole message
+    ("Text buttons are not allowed in the inline keyboard").
+    """
+
+    def __init__(self, text, query="", current_chat=False):
+        super().__init__(text)
+        self._switch_field = "switch_inline_query_current_chat" if current_chat else "switch_inline_query"
+        self._switch_query = query
+
+    def to_dict(self):
+        data = super().to_dict()
+        data[self._switch_field] = self._switch_query
+        return data
+
+
 def audio_keyboard(track, inline=False):
     """Buttons under every audio: Lyrics · Similar · Share."""
     kb = types.InlineKeyboardMarkup()
     tid = track.get("id")
-    share = types.InlineKeyboardButton("↗ Share", switch_inline_query=f"{track['artist']} {track['title']}"[:200])
+    share = SwitchInlineButton("↗ Share", f"{track['artist']} {track['title']}"[:200])
     if inline:
         # Inline messages live in other chats, so these open the bot instead.
         row = [types.InlineKeyboardButton("Lyrics", url=start_link(f"ly_{tid}"))]
@@ -804,7 +1135,7 @@ def send_results(chat_id, tracks, header, effect=None, empty_text="Nothing found
 def send_search(chat_id, query, header=None, effect=None):
     header = header or f"🎧 <b>{esc(query)}</b>"
     try:
-        with chat_action(chat_id, "typing"):
+        with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
             tracks = search_soundcloud(query)
     except Exception:
         log.exception("search failed")
@@ -815,7 +1146,7 @@ def send_search(chat_id, query, header=None, effect=None):
 
 def send_similar(chat_id, track_id):
     try:
-        with chat_action(chat_id, "typing"):
+        with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
             base = get_track(track_id)
             tracks = related_tracks(track_id)
     except Exception:
@@ -827,7 +1158,7 @@ def send_similar(chat_id, track_id):
 
 
 def send_lyrics(chat_id, artist="", title="", query="", reply_to=None):
-    with chat_action(chat_id, "typing"):
+    with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
         found = fetch_lyrics(artist, title, query)
     if not found:
         bot.send_message(chat_id, "Lyrics not found for this track.",
@@ -882,7 +1213,7 @@ def send_track(chat_id, track):
 
     started = time.monotonic()
     try:
-        with chat_action(chat_id, "upload_document"):
+        with status_emoji(chat_id, "⌛"), chat_action(chat_id, "upload_document"):
             upload_track(track, chat_id, reply_markup=kb)
         log.info("sent %s in %.1fs", track["url"], time.monotonic() - started)
         return "ok"
@@ -911,6 +1242,39 @@ def file_id_for_inline(track, user_id):
     return msg.audio.file_id
 
 
+_inline_busy = set()
+_inline_lock = threading.Lock()
+
+
+def fill_inline_message(track_id, inline_message_id, user_id):
+    """Put the real audio into an inline placeholder message (only one worker per message)."""
+    with _inline_lock:
+        if inline_message_id in _inline_busy:
+            return
+        _inline_busy.add(inline_message_id)
+    try:
+        track = get_track(track_id)
+        file_id = file_id_for_inline(track, user_id)
+        bot.edit_message_media(
+            types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
+            inline_message_id=inline_message_id, reply_markup=audio_keyboard(track, inline=True))
+    except Exception as e:
+        log.warning("inline upload failed: %s", e)
+        if isinstance(e, ProtectedTrackError):
+            text = "This track is protected and can't be sent."
+        elif not STORAGE_CHAT_ID and ("403" in str(e) or "chat not found" in str(e)):
+            text = f"Open @{BOT_USERNAME} and press Start once, then try again."
+        else:
+            text = "Couldn't load this track."
+        try:
+            bot.edit_message_text(text, inline_message_id=inline_message_id)
+        except Exception:
+            pass
+    finally:
+        with _inline_lock:
+            _inline_busy.discard(inline_message_id)
+
+
 # ---------- song recognition ----------
 
 def shazam_card(result):
@@ -922,36 +1286,42 @@ def shazam_card(result):
     return "\n".join(lines)
 
 
-def handle_identify(message, file_id, file_unique_id, file_size):
-    chat_id = message.chat.id
-    cached = cache_get("shazam:" + file_unique_id)
+def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
+    """Shared recognition flow: 🔍 → Shazam → cover card → track list.
+
+    `load_file(path)` writes the audio/video to recognise into `path`.
+    `react_on` is the user's message to put reactions on (if any).
+    """
+    reply = reply_params(reply_to)
+    cached = cache_get("shazam:" + cache_id)
     if cached is None:
-        if file_size and file_size > 20 * 1024 * 1024:
-            bot.reply_to(message, "This file is too big — bots can download up to 20 MB.")
-            return
-        react(chat_id, message.message_id, "👀")
+        if react_on:
+            react(chat_id, react_on, "👀")
         try:
-            with chat_action(chat_id, "typing"), ram_tempdir() as d:
+            with status_emoji(chat_id, "🔍", reply_to), chat_action(chat_id, "typing"), ram_tempdir() as d:
                 path = os.path.join(d, "input")
-                with open(path, "wb") as f:
-                    f.write(bot.download_file(bot.get_file(file_id).file_path))
+                load_file(path)
                 result = identify(path, use_gpu=BOT_USE_GPU)
-        except Exception:
-            log.exception("identify failed")
-            react(chat_id, message.message_id, None)
-            bot.reply_to(message, "Could not process this audio. Please try another recording.")
+        except Exception as e:
+            log.warning("identify failed: %s", e, exc_info=not isinstance(e, MediaError))
+            if react_on:
+                react(chat_id, react_on, None)
+            text = str(e) if isinstance(e, MediaError) else "Could not process this audio. Please try another recording."
+            bot.send_message(chat_id, text, reply_parameters=reply)
             return
         cached = result or {}
-        cache_set("shazam:" + file_unique_id, cached)
+        cache_set("shazam:" + cache_id, cached)
 
     if not cached:
-        react(chat_id, message.message_id, "🤔")
-        bot.reply_to(message, "Couldn't recognise this one. Try a longer or clearer recording.")
+        if react_on:
+            react(chat_id, react_on, "🤔")
+        bot.send_message(chat_id, "Couldn't recognise the music here. Try a longer or clearer recording.",
+                         reply_parameters=reply)
         return
 
-    react(chat_id, message.message_id, "🔥")
+    if react_on:
+        react(chat_id, react_on, "🔥")
     card = shazam_card(cached)
-    reply = types.ReplyParameters(message.message_id, allow_sending_without_reply=True)
     try:
         if cached.get("cover"):
             with_effect(bot.send_photo, chat_id, cached["cover"], caption=card, reply_parameters=reply,
@@ -964,13 +1334,220 @@ def handle_identify(message, file_id, file_unique_id, file_size):
                 header=f"🎧 <b>{esc(cached['title'])}</b> — {esc(cached['artist'])}")
 
 
+def telegram_file_loader(file_id):
+    def load(path):
+        with open(path, "wb") as f:
+            f.write(bot.download_file(bot.get_file(file_id).file_path))
+    return load
+
+
+def handle_identify(message, file_id, file_unique_id, file_size):
+    if file_size and file_size > MAX_GETFILE_BYTES and cache_get("shazam:" + file_unique_id) is None:
+        bot.reply_to(message, "This file is too big — bots can download up to 20 MB.")
+        return
+    recognize(message.chat.id, message.message_id, file_unique_id, telegram_file_loader(file_id),
+              react_on=message.message_id)
+
+
+# ---------- media downloader (links) ----------
+
+UPLOAD_TIMEOUT = 180
+MEDIA_TTL = 7 * 24 * 60 * 60
+
+
+def media_key(url):
+    return hashlib.sha1(url.encode()).hexdigest()[:16]
+
+
+def media_keyboard(key):
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton("🎵 Find the music", callback_data=f"fm:{key}"),
+           types.InlineKeyboardButton("🎧 Audio", callback_data=f"ma:{key}"))
+    return kb
+
+
+def _input_file(item):
+    if "file_id" in item:
+        return item["file_id"]
+    f = io.BytesIO(item["data"])
+    f.name = item["name"]
+    return f
+
+
+def _sent_record(msg, fallback_kind):
+    """(kind, file_id) of a sent message, used to resend the same post instantly."""
+    for kind in ("video", "animation", "audio", "document"):
+        obj = getattr(msg, kind, None)
+        if obj:
+            return [kind, obj.file_id]
+    if msg.photo:
+        return ["photo", msg.photo[-1].file_id]
+    return [fallback_kind, None]
+
+
+SENDERS = {"video": "send_video", "photo": "send_photo", "animation": "send_animation",
+           "audio": "send_audio", "document": "send_document"}
+
+
+def _send_one(chat_id, item, reply_to=None, caption=None, reply_markup=None):
+    kind = item["kind"]
+    kwargs = {"caption": caption, "reply_markup": reply_markup, "reply_parameters": reply_params(reply_to),
+              "timeout": UPLOAD_TIMEOUT}
+    try:
+        send = getattr(bot, SENDERS[kind])
+        msg = send(chat_id, _input_file(item), supports_streaming=True, **kwargs) if kind == "video" \
+            else send(chat_id, _input_file(item), **kwargs)
+    except apihelper.ApiTelegramException as e:
+        if "file_id" in item or kind == "document":
+            raise
+        log.info("send_%s refused (%s), sending as a file", kind, e)
+        msg = bot.send_document(chat_id, _input_file(item), **kwargs)
+    return _sent_record(msg, kind)
+
+
+def _send_group(chat_id, chunk, reply_to, caption):
+    media = []
+    for i, item in enumerate(chunk):
+        cls = types.InputMediaPhoto if item["kind"] == "photo" else types.InputMediaVideo
+        extra = {} if item["kind"] == "photo" else {"supports_streaming": True}
+        media.append(cls(_input_file(item), caption=caption if i == 0 else None, **extra))
+    try:
+        msgs = bot.send_media_group(chat_id, media, reply_parameters=reply_params(reply_to),
+                                    timeout=UPLOAD_TIMEOUT)
+        return [_sent_record(m, item["kind"]) for m, item in zip(msgs, chunk)]
+    except apihelper.ApiTelegramException as e:
+        log.info("media group refused (%s), sending one by one", e)
+        return [_send_one(chat_id, item, reply_to if i == 0 else None, caption if i == 0 else None)
+                for i, item in enumerate(chunk)]
+
+
+def send_media_items(chat_id, items, key, reply_to):
+    """Send a downloaded post: one video/photo, or a carousel as albums of up to 10."""
+    caption = audio_caption()
+    visual = [i for i in items if i["kind"] in ("photo", "video", "animation")]
+    rest = [i for i in items if i not in visual]
+    sent = []
+    if len(visual) == 1:
+        item = visual[0]
+        kb = media_keyboard(key) if item["kind"] in ("video", "animation") else None
+        sent.append(_send_one(chat_id, item, reply_to, caption, kb))
+    elif visual:
+        for start in range(0, len(visual), 10):
+            chunk = visual[start:start + 10]
+            first = start == 0
+            if len(chunk) == 1:
+                sent.append(_send_one(chat_id, chunk[0], reply_to if first else None, caption if first else None))
+            else:
+                sent.extend(_send_group(chat_id, chunk, reply_to if first else None, caption if first else None))
+        if any(i["kind"] != "photo" for i in visual) or rest:
+            # albums can't carry buttons, so they go in a small message below
+            bot.send_message(chat_id, "🎵 Want to know the music in this post?", reply_markup=media_keyboard(key))
+    for item in rest:  # e.g. the sound of a TikTok photo slideshow
+        sent.append(_send_one(chat_id, item, None, caption))
+    return sent
+
+
+def handle_link(message, url):
+    chat_id, reply_to = message.chat.id, message.message_id
+    key = media_key(url)
+    if not cache_get("media:" + key, ttl=None):
+        cache_set("media:" + key, {"url": url, "title": None})
+
+    cached = cache_get("tgmedia:" + url, ttl=None)
+    if cached:
+        try:
+            send_media_items(chat_id, [{"kind": k, "file_id": fid} for k, fid in cached], key, reply_to)
+            return
+        except Exception as e:
+            log.info("cached media expired (%s), downloading again", e)
+
+    started = time.monotonic()
+    try:
+        with status_emoji(chat_id, "⌛", reply_to), chat_action(chat_id, "upload_video"):
+            result = download_media(url)
+            if result.get("title"):
+                cache_set("media:" + key, {"url": url, "title": result["title"]})
+            sent = send_media_items(chat_id, result["items"], key, reply_to)
+    except MediaError as e:
+        bot.send_message(chat_id, str(e), reply_parameters=reply_params(reply_to))
+        return
+    except Exception:
+        log.exception("media download failed for %s", url)
+        bot.send_message(chat_id, "Couldn't download from this link. Please try again later.",
+                         reply_parameters=reply_params(reply_to))
+        return
+    log.info("media %s sent in %.1fs (%d items)", url, time.monotonic() - started, len(sent))
+    if sent and all(fid for _, fid in sent):
+        cache_set("tgmedia:" + url, sent)
+
+
+def _message_video(message):
+    media = message.video or message.animation or message.video_note
+    return media if media and (media.file_size or 0) <= MAX_GETFILE_BYTES else None
+
+
+def find_music_in_post(message, key):
+    """'🎵 Find the music' button: recognise the song used in a downloaded video."""
+    media = _message_video(message)
+    source = cache_get("media:" + key, ttl=None) or {}
+
+    def load(path):
+        if media:  # the video is already in Telegram — no need to touch the site again
+            telegram_file_loader(media.file_id)(path)
+            return
+        if not source.get("url"):
+            raise MediaError("This post is too old — send the link again.")
+        with open(path, "wb") as f:
+            f.write(download_media_audio(source["url"]))
+
+    recognize(message.chat.id, message.message_id, media.file_unique_id if media else "post:" + key, load)
+
+
+def send_post_audio(message, key):
+    """'🎧 Audio' button: the soundtrack of a downloaded video as MP3."""
+    chat_id, reply_to = message.chat.id, message.message_id
+    cached_id = cache_get("tgpostaudio:" + key, ttl=None)
+    if cached_id:
+        try:
+            bot.send_audio(chat_id, cached_id, caption=audio_caption(), reply_parameters=reply_params(reply_to))
+            return
+        except Exception:
+            pass
+    media = _message_video(message)
+    source = cache_get("media:" + key, ttl=None) or {}
+    try:
+        with status_emoji(chat_id, "⌛", reply_to), chat_action(chat_id, "upload_voice"):
+            if media:
+                data = to_mp3(bot.download_file(bot.get_file(media.file_id).file_path))
+            elif source.get("url"):
+                data = download_media_audio(source["url"])
+            else:
+                raise MediaError("This post is too old — send the link again.")
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise TooBigError()
+            audio = io.BytesIO(data)
+            audio.name = safe_filename(source.get("title") or f"{BOT_USERNAME or 'audio'} {key[:6]}") + ".mp3"
+            msg = bot.send_audio(chat_id, audio, caption=audio_caption(), reply_parameters=reply_params(reply_to),
+                                 timeout=UPLOAD_TIMEOUT)
+    except MediaError as e:
+        bot.send_message(chat_id, str(e), reply_parameters=reply_params(reply_to))
+        return
+    except Exception:
+        log.exception("post audio failed")
+        bot.send_message(chat_id, "Couldn't get the audio from this video.", reply_parameters=reply_params(reply_to))
+        return
+    if msg.audio:
+        cache_set("tgpostaudio:" + key, msg.audio.file_id)
+
+
 # ---------- texts ----------
 
 def welcome_text():
     return (
         "<b>Hi! I'm your music assistant.</b>\n\n"
         "Send me a <b>song or artist name</b> and I'll find it.\n"
-        "Send a <b>voice message</b> or audio and I'll tell you what's playing.\n\n"
+        "Send a <b>voice message</b> or video and I'll tell you what's playing.\n"
+        "Send a <b>link</b> from TikTok, Instagram, YouTube and more — I'll download it.\n\n"
         "Open /help to see everything I can do."
     )
 
@@ -983,8 +1560,12 @@ def help_text():
         "Send a song or artist name — or use /search <i>query</i>. "
         "Tap a number to get the track with cover art.\n\n"
         "<b>🎙 Recognise a song</b>\n"
-        "Send a voice message, audio file or video note. "
+        "Send a voice message, audio file, video or video note. "
         "I'll show the song, album and year, then the full track.\n\n"
+        "<b>📥 Download from a link</b>\n"
+        "Send a link from TikTok, Instagram, YouTube, X, Facebook, Pinterest, Reddit, VK… "
+        "I'll send the video, photo or the whole carousel. "
+        "Under a video: <b>Find the music</b> — what song is playing, <b>Audio</b> — the sound as MP3.\n\n"
         "<b>💬 Inline mode</b>\n"
         f"In any chat type <code>{esc(me)} song name</code> and pick a track — "
         "it's sent right there, no need to leave the conversation.\n\n"
@@ -999,15 +1580,16 @@ def help_text():
         "<blockquote expandable><b>Tips</b>\n"
         "• Artist + title gives the most accurate results: <i>Adele Hello</i>\n"
         "• For recognition, 5–15 seconds of clear sound is enough\n"
-        "• Tracks you've already received come back instantly\n"
+        "• Tracks and links you've already received come back instantly\n"
+        "• Bots can send files up to 50 MB, so long videos come in lower quality\n"
         "• Protected tracks that can't be sent are hidden automatically</blockquote>"
     )
 
 
 def help_keyboard():
     kb = types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton("🔎 Try inline search", switch_inline_query_current_chat=""))
-    kb.row(types.InlineKeyboardButton("↗ Share the bot", switch_inline_query=""))
+    kb.row(SwitchInlineButton("🔎 Try inline search", current_chat=True))
+    kb.row(SwitchInlineButton("↗ Share the bot"))
     return kb
 
 
@@ -1021,8 +1603,8 @@ def setup_bot_profile():
         ])
         if not (bot.get_my_description().description or "").strip():
             bot.set_my_description(
-                "Find any song by name, recognise music from a voice message, read lyrics "
-                "and share tracks in any chat with inline mode.")
+                "Find any song by name, recognise music from a voice message or video, read lyrics, "
+                "download videos and photos from TikTok, Instagram, YouTube and more.")
         if not (bot.get_my_short_description().short_description or "").strip():
             bot.set_my_short_description("Search, recognise and share music. Lyrics included.")
     except Exception as e:
@@ -1080,9 +1662,9 @@ if bot:
     def cmd_cache(message):
         bot.send_message(message.chat.id, f"Cache entries: <b>{cache_size()}</b>")
 
-    @bot.message_handler(content_types=["audio", "voice", "video_note"])
+    @bot.message_handler(content_types=["audio", "voice", "video_note", "video"])
     def on_audio(message):
-        media = message.audio or message.voice or message.video_note
+        media = message.audio or message.voice or message.video_note or message.video
         handle_identify(message, media.file_id, media.file_unique_id, media.file_size)
 
     @bot.message_handler(
@@ -1099,6 +1681,10 @@ if bot:
             bot.reply_to(message, "Unknown command — see /help")
             return
         if message.via_bot:  # an inline result the user just sent
+            return
+        url = find_url(message.text)
+        if url:  # a link -> download the video / photos from it
+            handle_link(message, url)
             return
         send_search(message.chat.id, message.text.strip())
 
@@ -1126,46 +1712,34 @@ if bot:
                     reply_markup=audio_keyboard(t, inline=True)))
             else:
                 loading = types.InlineKeyboardMarkup()
-                loading.row(types.InlineKeyboardButton("Loading…", callback_data="noop"))
+                loading.row(types.InlineKeyboardButton("▶ Load audio", callback_data=f"il:{t['id']}"))
                 results.append(types.InlineQueryResultArticle(
                     id=f"t{t['id']}", title=t["title"],
                     description=f"{t['artist']} · {format_duration(t['duration'])}",
                     thumbnail_url=(t.get("cover") or "").replace("-t500x500.", "-t300x300.") or None,
                     input_message_content=types.InputTextMessageContent(
-                        f"🎧 <b>{esc(t['title'])}</b> — {esc(t['artist'])}\n<i>Loading…</i>", parse_mode="HTML"),
+                        f"🎧 <b>{esc(t['title'])}</b> — {esc(t['artist'])}", parse_mode="HTML"),
                     reply_markup=loading))
         bot.answer_inline_query(query.id, results, cache_time=60, button=types.InlineQueryResultsButton(
             "Open the bot", start_parameter="inline"))
 
     @bot.chosen_inline_handler(func=lambda r: True)
     def on_inline_chosen(result):
-        """Replace the 'Loading…' message with the real audio (needs /setinlinefeedback in BotFather)."""
-        if not result.result_id.startswith("t") or not result.inline_message_id:
-            return
-        try:
-            track = get_track(result.result_id[1:])
-            file_id = file_id_for_inline(track, result.from_user.id)
-            bot.edit_message_media(
-                types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
-                inline_message_id=result.inline_message_id, reply_markup=audio_keyboard(track, inline=True))
-        except Exception as e:
-            log.warning("inline upload failed: %s", e)
-            if isinstance(e, ProtectedTrackError):
-                text = "This track is protected and can't be sent."
-            elif not STORAGE_CHAT_ID and "403" in str(e):
-                text = f"Open @{BOT_USERNAME} and press Start once, then try again."
-            else:
-                text = "Couldn't load this track."
-            try:
-                bot.edit_message_text(text, inline_message_id=result.inline_message_id)
-            except Exception:
-                pass
+        """Auto-replace the placeholder with the audio. Only arrives if /setinlinefeedback is on;
+        otherwise the "▶ Load audio" button on the placeholder does the same job."""
+        log.info("chosen inline result %s", result.result_id)
+        if result.result_id.startswith("t") and result.inline_message_id:
+            fill_inline_message(result.result_id[1:], result.inline_message_id, result.from_user.id)
 
     # ----- buttons -----
 
     @bot.callback_query_handler(func=lambda c: True)
     def on_callback(call):
         kind, _, value = (call.data or "").partition(":")
+        if kind == "il" and call.inline_message_id:
+            bot.answer_callback_query(call.id, "Loading…")
+            fill_inline_message(value, call.inline_message_id, call.from_user.id)
+            return
         if kind == "noop" or call.message is None:
             bot.answer_callback_query(call.id)
             return
@@ -1180,6 +1754,14 @@ if bot:
         if kind == "sim":
             bot.answer_callback_query(call.id)
             send_similar(chat_id, value)
+            return
+        if kind == "fm":
+            bot.answer_callback_query(call.id, "Listening…")
+            find_music_in_post(call.message, value)
+            return
+        if kind == "ma":
+            bot.answer_callback_query(call.id)
+            send_post_audio(call.message, value)
             return
 
         session = _recall(chat_id, message_id)
@@ -1249,54 +1831,19 @@ def run_bot():
 # ==========================================
 
 
-def ui_search(query):
-    if not query or not query.strip():
-        return "Type a song or artist name."
-    try:
-        tracks = search_soundcloud(query)
-    except Exception as e:
-        return f"❌ Search failed: {e}"
-    if not tracks:
-        return "Nothing found."
-    rows = ["| # | Title | Duration |", "|---|---|---|"]
-    for i, t in enumerate(tracks, 1):
-        name = t["name"].replace("|", "\\|")
-        rows.append(f"| {i} | [{name}]({t['url']}) | {format_duration(t['duration'])} |")
-    return "\n".join(rows)
+# The public page shows only a status placeholder: no search / identify tools on the web.
+# The Telegram bot keeps running in the background.
+PLACEHOLDER_HTML = """
+<div style="min-height:70vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+            text-align:center;font-family:system-ui,sans-serif">
+  <div style="font-size:64px">🚧</div>
+  <h1 style="margin:12px 0 4px;font-size:32px">In deployment</h1>
+  <p style="opacity:.6;margin:0">Please check back later.</p>
+</div>
+"""
 
-
-def ui_identify(audio_path):
-    if not audio_path:
-        return "Upload or record some audio first."
-    try:
-        result = identify(audio_path)
-    except Exception as e:
-        return f"❌ {e}"
-    if not result:
-        return "😕 Could not identify this track."
-    md = f"### ✅ {result['artist']} — {result['title']}\n"
-    if result.get("url"):
-        md += f"\n[Open in Shazam]({result['url']})\n"
-    if result.get("cover"):
-        md += f"\n![cover]({result['cover']})\n"
-    return md
-
-
-with gr.Blocks(title="Musics") as demo:
-    gr.Markdown("# 🎵 Musics\nTelegram music bot · SoundCloud search · Shazam identification · ZeroGPU")
-    status_md = gr.Markdown()
-    with gr.Tab("🔍 Search"):
-        query_box = gr.Textbox(label="Song or artist", placeholder="e.g. Daft Punk Get Lucky")
-        search_btn = gr.Button("Search", variant="primary")
-        search_out = gr.Markdown()
-        search_btn.click(ui_search, query_box, search_out)
-        query_box.submit(ui_search, query_box, search_out)
-    with gr.Tab("🎧 Identify"):
-        audio_in = gr.Audio(sources=["upload", "microphone"], type="filepath", label="Audio")
-        identify_btn = gr.Button("Identify", variant="primary")
-        identify_out = gr.Markdown()
-        identify_btn.click(ui_identify, audio_in, identify_out)
-    demo.load(lambda: bot_status, None, status_md)
+with gr.Blocks(title="In deployment") as demo:
+    gr.HTML(PLACEHOLDER_HTML)
 
 
 if __name__ == "__main__":

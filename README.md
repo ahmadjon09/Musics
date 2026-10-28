@@ -17,6 +17,11 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 - 🔎 Fast music search with a clean, paged track list
 - 🎙 Song recognition from voice messages, audio and video notes — with a cover-art card
   (album, year, genre), reactions and a message effect
+- 📥 **Downloads from links** — TikTok, Instagram, YouTube, X, Facebook, Pinterest, Reddit, VK…
+  Videos, photos and whole carousels (sent as albums). Under a video: **🎵 Find the music**
+  (recognises the song used in it) and **🎧 Audio** (the sound as MP3). Powered by a self-hosted
+  [cobalt](https://github.com/imputnet/cobalt) instance, with yt-dlp as a fallback
+- 🔍 / ⌛ status emoji while searching / downloading (removed when done)
 - 💬 **Inline mode** — type `@yourbot song` in any chat and send the track right there
 - 🎵 Buttons under every track: **Lyrics** (expandable quote), **Similar**, **Share**
 - ⚡ Tracks are downloaded in parallel into RAM, tagged in memory (title, artist, album art)
@@ -35,13 +40,24 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 |---|---|---|
 | `BOT_TOKEN` | yes | Telegram bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_API_URL` | yes on HF | Proxy for the Telegram Bot API, e.g. `https://tg-proxy.<name>.workers.dev` |
-| `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately. |
+| `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately — so the user must have pressed Start in the bot once. Recommended. |
+| `COBALT_API_URL` | no | Your own cobalt instance for link downloads, e.g. `https://<user>-cobalt.hf.space/`. Without it the bot uses yt-dlp (fewer sites, no carousels). |
+| `COBALT_API_KEY` | no | API key of that instance (sent as `Authorization: Api-Key …`) |
+
+### Link downloads (cobalt)
+
+The public `api.cobalt.tools` is protected and not allowed for other projects, so run your
+own instance — the [`cobalt-space/`](cobalt-space/) folder is a ready Hugging Face Docker Space
+(free CPU is enough; setup steps are in its README). Then set `COBALT_API_URL` and
+`COBALT_API_KEY` in this Space. Telegram limits bots to 50 MB uploads, so long videos are sent
+in 720p → 480p → 360p, whichever fits.
 
 ### BotFather settings (for inline mode)
 
 1. `/setinline` → choose the bot → enter a placeholder, e.g. `Search music…`
 2. `/setinlinefeedback` → choose the bot → `100%`
-   (needed so the bot can replace "Loading…" with the audio after a result is picked)
+   (the picked track then turns into audio automatically; without it, the message shows a
+   **▶ Load audio** button that does the same on tap)
 
 The command menu and the bot description are set automatically on start
 (the description only if you haven't set one yourself).
