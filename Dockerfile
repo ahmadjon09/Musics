@@ -2,6 +2,7 @@ FROM node:20-slim
 
 # Environment variables
 ENV BOT_TOKEN="" \
+    PORT=7860 \
     NODE_ENV=production
 
 # Install system dependencies including ffmpeg and python
