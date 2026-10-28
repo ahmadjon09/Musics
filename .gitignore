@@ -20,3 +20,7 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+
+# Runtime cache
+cache.json
+cache.json.tmp
