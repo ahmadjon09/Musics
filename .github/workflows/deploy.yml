@@ -15,6 +15,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set Space hardware to CPU basic (ZeroGPU only works with Gradio SDK)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          curl -fsS -X POST "https://huggingface.co/api/spaces/ahmadjon09/gd8729d/hardware" \
+            -H "Authorization: Bearer $HF_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"flavor": "cpu-basic"}' \
+            || echo "::warning::Could not change Space hardware. Set it to 'CPU basic' manually in Space Settings."
+
       - name: Push to Hugging Face Hub
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
