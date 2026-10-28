@@ -1831,54 +1831,19 @@ def run_bot():
 # ==========================================
 
 
-def ui_search(query):
-    if not query or not query.strip():
-        return "Type a song or artist name."
-    try:
-        tracks = search_soundcloud(query)
-    except Exception as e:
-        return f"❌ Search failed: {e}"
-    if not tracks:
-        return "Nothing found."
-    rows = ["| # | Title | Duration |", "|---|---|---|"]
-    for i, t in enumerate(tracks, 1):
-        name = t["name"].replace("|", "\\|")
-        rows.append(f"| {i} | [{name}]({t['url']}) | {format_duration(t['duration'])} |")
-    return "\n".join(rows)
+# The public page shows only a status placeholder: no search / identify tools on the web.
+# The Telegram bot keeps running in the background.
+PLACEHOLDER_HTML = """
+<div style="min-height:70vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+            text-align:center;font-family:system-ui,sans-serif">
+  <div style="font-size:64px">🚧</div>
+  <h1 style="margin:12px 0 4px;font-size:32px">In deployment</h1>
+  <p style="opacity:.6;margin:0">Please check back later.</p>
+</div>
+"""
 
-
-def ui_identify(audio_path):
-    if not audio_path:
-        return "Upload or record some audio first."
-    try:
-        result = identify(audio_path)
-    except Exception as e:
-        return f"❌ {e}"
-    if not result:
-        return "😕 Could not identify this track."
-    md = f"### ✅ {result['artist']} — {result['title']}\n"
-    if result.get("url"):
-        md += f"\n[Open in Shazam]({result['url']})\n"
-    if result.get("cover"):
-        md += f"\n![cover]({result['cover']})\n"
-    return md
-
-
-with gr.Blocks(title="Musics") as demo:
-    gr.Markdown("# 🎵 Musics\nTelegram music bot · SoundCloud search · Shazam identification · ZeroGPU")
-    status_md = gr.Markdown()
-    with gr.Tab("🔍 Search"):
-        query_box = gr.Textbox(label="Song or artist", placeholder="e.g. Daft Punk Get Lucky")
-        search_btn = gr.Button("Search", variant="primary")
-        search_out = gr.Markdown()
-        search_btn.click(ui_search, query_box, search_out)
-        query_box.submit(ui_search, query_box, search_out)
-    with gr.Tab("🎧 Identify"):
-        audio_in = gr.Audio(sources=["upload", "microphone"], type="filepath", label="Audio")
-        identify_btn = gr.Button("Identify", variant="primary")
-        identify_out = gr.Markdown()
-        identify_btn.click(ui_identify, audio_in, identify_out)
-    demo.load(lambda: bot_status, None, status_md)
+with gr.Blocks(title="In deployment") as demo:
+    gr.HTML(PLACEHOLDER_HTML)
 
 
 if __name__ == "__main__":
