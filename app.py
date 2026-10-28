@@ -224,7 +224,8 @@ def to_wav_bytes(samples):
 
 
 async def _shazam(wav):
-    return await Shazam().recognize(wav)
+    async with Shazam() as shazam:
+        return await shazam.recognize(wav)
 
 
 def identify(path):
