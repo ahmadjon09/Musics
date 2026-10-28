@@ -21,6 +21,10 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
   Videos, photos and whole carousels (sent as albums). Under a video: **🎵 Find the music**
   (recognises the song used in it) and **🎧 Audio** (the sound as MP3). Powered by a self-hosted
   [cobalt](https://github.com/imputnet/cobalt) instance, with yt-dlp as a fallback
+- 🌐 **Uzbek, Russian and English** — picked automatically from the user's Telegram language;
+  anyone else chooses on /start, and `/lang` (or the 🌐 button in /help) switches any time.
+  Texts live in `i18n.py`
+- 📋 Track list: plain numbers (1, 2, 3…), tap a duration to copy it
 - 🔍 / ⌛ status emoji while searching / downloading (removed when done)
 - 💬 **Inline mode** — type `@yourbot song` in any chat and send the track right there
 - 🎵 Buttons under every track: **Lyrics** (expandable quote), **Similar**, **Share**
