@@ -16,12 +16,16 @@ import io
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 import wave
 from collections import OrderedDict
+
+from PIL import Image
 
 import gradio as gr
 import numpy as np
@@ -57,6 +61,7 @@ SEARCH_LIMIT = 20
 TRACKS_PER_PAGE = 10
 MAX_TRACK_SECONDS = 20 * 60
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # Telegram bots can send files up to 50 MB
+SOURCE_NAME = "SoundCloud"
 
 # ==========================================
 # FILE CACHE
@@ -110,9 +115,30 @@ def format_duration(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+def split_artist_title(raw_title, uploader, artists=None):
+    """'Artist - Song' -> ('Artist', 'Song'); falls back to the uploader name."""
+    title = " ".join((raw_title or "").split()) or "Unknown title"
+    artist = ", ".join(artists) if artists else ""
+    m = re.match(r"^(.+?)\s+[-–—]\s+(.+)$", title)
+    if m:
+        if not artist:
+            return m.group(1), m.group(2)
+        if m.group(1).lower() == artist.lower():
+            return artist, m.group(2)
+    return artist or uploader or "Unknown artist", title
+
+
+def pick_cover(thumbnails):
+    by_id = {t.get("id"): t.get("url") for t in thumbnails or [] if t.get("url")}
+    for size in ("t500x500", "crop", "t300x300", "large"):
+        if by_id.get(size):
+            return by_id[size]
+    return next(iter(by_id.values()), None)
+
+
 def search_soundcloud(query, limit=SEARCH_LIMIT):
     query = " ".join(query.split())
-    key = "search:" + query.lower()
+    key = "search2:" + query.lower()
     cached = cache_get(key)
     if cached is not None:
         return cached
@@ -126,12 +152,14 @@ def search_soundcloud(query, limit=SEARCH_LIMIT):
         url = e.get("webpage_url")
         if not url:
             continue
+        artist, title = split_artist_title(e.get("title"), e.get("uploader"), e.get("artists"))
         tracks.append(
             {
-                "title": e.get("title") or "Unknown title",
-                "artist": e.get("uploader") or "Unknown artist",
+                "name": " ".join((e.get("title") or "Unknown title").split()),
+                "title": title,
+                "artist": artist,
                 "duration": int(e.get("duration") or 0),
-                "likes": int(e.get("like_count") or 0),
+                "cover": pick_cover(e.get("thumbnails")),
                 "url": url,
             }
         )
@@ -157,6 +185,47 @@ def download_track(url, workdir):
     if not files:
         raise RuntimeError("Download failed")
     return files[0], info
+
+
+def fetch_cover(url, workdir):
+    """Download album art; return (cover_jpg_path, telegram_thumb_bytes) or (None, None)."""
+    if not url:
+        return None, None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            img = Image.open(io.BytesIO(r.read())).convert("RGB")
+    except Exception as e:
+        log.warning("cover download failed: %s", e)
+        return None, None
+    cover_path = os.path.join(workdir, "cover.jpg")
+    img.copy().resize((500, 500)).save(cover_path, "JPEG", quality=90)
+    thumb = io.BytesIO()
+    img.resize((320, 320)).save(thumb, "JPEG", quality=85)  # Telegram: JPEG, <=320px, <200 KB
+    thumb.seek(0)
+    thumb.name = "thumb.jpg"
+    return cover_path, thumb
+
+
+def tag_mp3(path, track, cover_path):
+    """Write clean title/artist tags and embed the album art into the MP3."""
+    out = path + ".tagged.mp3"
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path]
+    if cover_path:
+        cmd += ["-i", cover_path, "-map", "0:a", "-map", "1:v", "-disposition:v", "attached_pic",
+                "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
+    cmd += ["-c", "copy", "-id3v2_version", "3", "-map_metadata", "-1",
+            "-metadata", f"title={track['title']}", "-metadata", f"artist={track['artist']}", out]
+    try:
+        subprocess.run(cmd, capture_output=True, check=True)
+        return out
+    except subprocess.CalledProcessError as e:
+        log.warning("tagging failed: %s", e.stderr.decode(errors="ignore")[-300:])
+        return path
+
+
+def audio_caption(track):
+    return f'Source: <a href="{html.escape(track["url"], quote=True)}">{SOURCE_NAME}</a>'
 
 
 # ==========================================
@@ -278,13 +347,11 @@ def results_page(tracks, page):
     pages = max(1, -(-len(tracks) // TRACKS_PER_PAGE))
     page = min(max(page, 1), pages)
     start = (page - 1) * TRACKS_PER_PAGE
-    lines = ["🎵 <b>Search results</b>\n"]
+    lines = []
     for i, t in enumerate(tracks[start:start + TRACKS_PER_PAGE], start + 1):
-        lines.append(
-            f"<b>{i}.</b> {html.escape(t['title'])}\n"
-            f"     👤 {html.escape(t['artist'])} · ⏱ {format_duration(t['duration'])} · 💚 {t['likes']}"
-        )
-    lines.append(f"\n📄 Page {page}/{pages} · {len(tracks)} tracks · tap a number to download")
+        lines.append(f"{i}. {html.escape(t['name'])}  <i>{format_duration(t['duration'])}</i>")
+    if pages > 1:
+        lines.append(f"\n{page}/{pages}")
 
     kb = types.InlineKeyboardMarkup()
     numbers = [
@@ -295,16 +362,17 @@ def results_page(tracks, page):
         kb.row(*numbers[row:row + 5])
     nav = []
     if page > 1:
-        nav.append(types.InlineKeyboardButton("◀️ Prev", callback_data=f"pg:{page - 1}"))
+        nav.append(types.InlineKeyboardButton("« Prev", callback_data=f"pg:{page - 1}"))
     if page < pages:
-        nav.append(types.InlineKeyboardButton("Next ▶️", callback_data=f"pg:{page + 1}"))
+        nav.append(types.InlineKeyboardButton("Next »", callback_data=f"pg:{page + 1}"))
     if nav:
         kb.row(*nav)
     return "\n".join(lines), kb
 
 
-def send_search(chat_id, query, header=""):
-    wait = bot.send_message(chat_id, f"{header}🔍 Searching SoundCloud: <b>{html.escape(query)}</b>…")
+def send_search(chat_id, query, header=None):
+    header = header or f"<b>{html.escape(query)}</b>\n\n"
+    wait = bot.send_message(chat_id, f"Searching <b>{html.escape(query)}</b>…")
     try:
         tracks = search_soundcloud(query)
     except Exception:
@@ -312,7 +380,7 @@ def send_search(chat_id, query, header=""):
         bot.edit_message_text("❌ Search failed. Please try again later.", chat_id, wait.message_id)
         return
     if not tracks:
-        bot.edit_message_text(f"{header}❌ Nothing found for <b>{html.escape(query)}</b>.", chat_id, wait.message_id)
+        bot.edit_message_text(f"Nothing found for <b>{html.escape(query)}</b>.", chat_id, wait.message_id)
         return
     text, kb = results_page(tracks, 1)
     bot.edit_message_text(header + text, chat_id, wait.message_id, reply_markup=kb, disable_web_page_preview=True)
@@ -320,10 +388,10 @@ def send_search(chat_id, query, header=""):
 
 
 def send_track(chat_id, track):
-    cached_id = cache_get("tgfile:" + track["url"], ttl=None)
+    cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
     if cached_id:
         try:
-            bot.send_audio(chat_id, cached_id)
+            bot.send_audio(chat_id, cached_id, caption=audio_caption(track))
             return
         except Exception:
             log.info("cached file_id expired, downloading again")
@@ -332,19 +400,22 @@ def send_track(chat_id, track):
         bot.send_message(chat_id, "❌ This track is too long to send (max 20 minutes).")
         return
 
-    status = bot.send_message(chat_id, f"⏬ Downloading <b>{html.escape(track['title'])}</b>…")
+    status = bot.send_message(chat_id, f"Downloading <b>{html.escape(track['name'])}</b>…")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path, _ = download_track(track["url"], tmp)
+            cover_path, thumb = fetch_cover(track.get("cover"), tmp)
+            path = tag_mp3(path, track, cover_path)
             if os.path.getsize(path) > MAX_UPLOAD_BYTES:
                 raise RuntimeError("File is larger than 50 MB")
             with open(path, "rb") as f:
                 msg = bot.send_audio(
                     chat_id, f, title=track["title"], performer=track["artist"],
-                    duration=track["duration"] or None, caption=f"🔗 {track['url']}",
+                    duration=track["duration"] or None, thumbnail=thumb,
+                    caption=audio_caption(track),
                 )
         if msg.audio:
-            cache_set("tgfile:" + track["url"], msg.audio.file_id)
+            cache_set("tgfile2:" + track["url"], msg.audio.file_id)
         bot.delete_message(chat_id, status.message_id)
     except Exception as e:
         log.exception("download failed")
@@ -376,7 +447,7 @@ def handle_identify(message, file_id, file_unique_id, file_size):
     if not cached:
         bot.reply_to(message, "😕 Could not identify this track. Try a longer or clearer recording.")
         return
-    header = f"✅ <b>{html.escape(cached['artist'])} — {html.escape(cached['title'])}</b>\n\n"
+    header = f"<b>{html.escape(cached['artist'])} — {html.escape(cached['title'])}</b>\n\n"
     send_search(chat_id, f"{cached['artist']} {cached['title']}", header=header)
 
 
@@ -449,7 +520,7 @@ if bot:
             if not 0 <= idx < len(tracks):
                 bot.answer_callback_query(call.id, "❌ Unknown track")
                 return
-            bot.answer_callback_query(call.id, "⏬ Sending…")
+            bot.answer_callback_query(call.id, "Sending…")
             send_track(chat_id, tracks[idx])
         else:
             bot.answer_callback_query(call.id)
@@ -484,11 +555,10 @@ def ui_search(query):
         return f"❌ Search failed: {e}"
     if not tracks:
         return "Nothing found."
-    rows = ["| # | Title | Artist | Duration | Likes |", "|---|---|---|---|---|"]
+    rows = ["| # | Title | Duration |", "|---|---|---|"]
     for i, t in enumerate(tracks, 1):
-        title = t["title"].replace("|", "\\|")
-        artist = t["artist"].replace("|", "\\|")
-        rows.append(f"| {i} | [{title}]({t['url']}) | {artist} | {format_duration(t['duration'])} | {t['likes']} |")
+        name = t["name"].replace("|", "\\|")
+        rows.append(f"| {i} | [{name}]({t['url']}) | {format_duration(t['duration'])} |")
     return "\n".join(rows)
 
 
