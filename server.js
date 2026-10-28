@@ -32,7 +32,7 @@ function saveCache() {
 // ==========================================
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 7860;
 
 // Health check endpoint
 app.get('/', (req, res) => {
@@ -541,10 +541,3 @@ module.exports = {
   queryCache,
   saveCache,
 };
-
-// Start Express server if running directly
-if (require.main === module) {
-  httpServer.listen(PORT, () => {
-    console.log(`🌐 Server listening on port ${PORT}`);
-  });
-}
