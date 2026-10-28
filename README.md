@@ -14,13 +14,16 @@ pinned: false
 
 Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 
-- 🔍 SoundCloud search via the SoundCloud API (one request, ~0.3 s)
-- ⚡ Fast downloads: HLS segments are fetched in parallel into RAM, tagged in memory
-  (title, artist, album art) and sent to Telegram straight from memory — no disk, no re-encoding
-- 🎧 Song identification from audio, voice messages and video notes (`shazamio`)
+- 🔎 Fast music search with a clean, paged track list
+- 🎙 Song recognition from voice messages, audio and video notes — with a cover-art card
+  (album, year, genre), reactions and a message effect
+- 💬 **Inline mode** — type `@yourbot song` in any chat and send the track right there
+- 🎵 Buttons under every track: **Lyrics** (expandable quote), **Similar**, **Share**
+- ⚡ Tracks are downloaded in parallel into RAM, tagged in memory (title, artist, album art)
+  and sent straight to Telegram; repeat requests are instant (cached `file_id`)
+- 🛡 DRM-protected / preview-only tracks are hidden automatically
 - 🟢 ZeroGPU: `@spaces.GPU` audio pre-processing in the Gradio "Identify" tab
   (the bot uses the CPU version by default, set `BOT_USE_GPU=1` to change)
-- 📦 Cache for searches, identifications and Telegram `file_id`s (repeat requests are instant)
 
 ## Space settings
 
@@ -32,6 +35,16 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 |---|---|---|
 | `BOT_TOKEN` | yes | Telegram bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_API_URL` | yes on HF | Proxy for the Telegram Bot API, e.g. `https://tg-proxy.<name>.workers.dev` |
+| `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately. |
+
+### BotFather settings (for inline mode)
+
+1. `/setinline` → choose the bot → enter a placeholder, e.g. `Search music…`
+2. `/setinlinefeedback` → choose the bot → `100%`
+   (needed so the bot can replace "Loading…" with the audio after a result is picked)
+
+The command menu and the bot description are set automatically on start
+(the description only if you haven't set one yourself).
 
 ### Why `TELEGRAM_API_URL`?
 
