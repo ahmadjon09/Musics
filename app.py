@@ -15,6 +15,8 @@ import functools
 import glob
 import hashlib
 import html
+from http.cookiejar import MozillaCookieJar
+from http.cookies import SimpleCookie, CookieError
 import io
 import json
 import logging
@@ -82,6 +84,7 @@ MAX_GETFILE_BYTES = 20 * 1024 * 1024  # ...and download files up to 20 MB
 COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
 YTDLP_COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "").strip()
+SOUNDCLOUD_COOKIE = os.getenv("SOUNDCLOUD_COOKIE", "").strip()
 if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
     COBALT_API_URL += "/"
 
@@ -157,7 +160,49 @@ http.headers.update({
     "Origin": "https://soundcloud.com",
     "Referer": "https://soundcloud.com/",
 })
+def soundcloud_cookies(raw):
+    """Parse a browser Cookie header, without logging its sensitive contents."""
+    raw = raw.strip()
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:].strip()
+    if not raw or "\n" in raw or "\r" in raw:
+        return {}
+    try:
+        parsed = SimpleCookie()
+        parsed.load(raw)
+        return {name: morsel.value for name, morsel in parsed.items()}
+    except CookieError:
+        log.warning("Invalid SOUNDCLOUD_COOKIE; continuing without cookies")
+        return {}
+
+
+SC_COOKIES = soundcloud_cookies(SOUNDCLOUD_COOKIE)
+for name, value in SC_COOKIES.items():
+    # Cookies must not be sent to CDN hosts or other services.
+    http.cookies.set(name, value, domain=".soundcloud.com", path="/", secure=True)
+
+
+@contextmanager
+def soundcloud_ytdlp_options(options):
+    """Give yt-dlp a temporary Netscape cookie jar; never write secrets to the repo."""
+    if not SC_COOKIES:
+        yield options
+        return
+    with tempfile.TemporaryDirectory(prefix="sc-cookies-", dir="/dev/shm" if os.access("/dev/shm", os.W_OK) else None) as d:
+        path = os.path.join(d, "cookies.txt")
+        jar = MozillaCookieJar(path)
+        for cookie in http.cookies:
+            if cookie.domain == ".soundcloud.com":
+                jar.set_cookie(cookie)
+        jar.save(ignore_discard=True, ignore_expires=True)
+        os.chmod(path, 0o600)
+        yield {**options, "cookiefile": path}
+
+
 http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=64, max_retries=2))
+sc_guest_http = requests.Session()
+sc_guest_http.headers.update(http.headers)
+sc_guest_http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=16, max_retries=2))
 SEGMENT_POOL = ThreadPoolExecutor(max_workers=24, thread_name_prefix="segment")
 SIDE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="side")
 
@@ -188,13 +233,22 @@ def sc_client_id(refresh=False):
 
 
 def sc_get(url, **params):
-    for attempt in range(2):
-        params["client_id"] = sc_client_id(refresh=attempt == 1)
-        r = http.get(url, params=params, timeout=15)
-        if r.status_code in (401, 403) and attempt == 0:
-            continue  # client_id expired
-        r.raise_for_status()
-        return r.json()
+    parsed_url = urlparse(url)
+    host = (parsed_url.hostname or "").lower()
+    token = SC_COOKIES.get("oauth_token") if parsed_url.scheme == "https" and host == "api-v2.soundcloud.com" else None
+    # Retry a rejected login anonymously, then refresh an expired client_id.
+    for refresh in (False, True):
+        params["client_id"] = sc_client_id(refresh=refresh)
+        for authenticated in ((True, False) if token else (False,)):
+            headers = {"Authorization": f"OAuth {token}"} if authenticated else {}
+            session = sc_guest_http if token and not authenticated else http
+            r = session.get(url, params=params, headers=headers, timeout=15)
+            if r.status_code not in (401, 403):
+                r.raise_for_status()
+                return r.json()
+        if refresh:
+            r.raise_for_status()
+    return r.json()
 
 
 def format_duration(seconds):
@@ -293,17 +347,19 @@ def _search_api(query, limit):
 
 def _search_ytdlp(query, limit):
     """Fallback: same API request, but with yt-dlp's client_id handling."""
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
-        ie = ydl.get_info_extractor("SoundcloudSearch")
-        ie.initialize()
-        data = ie._call_api(f"{SC_API}/search/tracks", query, query={
-            "q": query, "limit": limit * 2, "offset": 0, "app_locale": "en"})
+    with soundcloud_ytdlp_options({"quiet": True, "no_warnings": True}) as opts:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ie = ydl.get_info_extractor("SoundcloudSearch")
+            ie.initialize()
+            data = ie._call_api(f"{SC_API}/search/tracks", query, query={
+                "q": query, "limit": limit * 2, "offset": 0, "app_locale": "en"})
     return _tracks_from_collection(data.get("collection"))[:limit]
 
 
 def search_soundcloud(query, limit=SEARCH_LIMIT):
     query = " ".join(query.split())
-    key = "search5:" + query.lower()
+    cookie_scope = hashlib.sha256(SOUNDCLOUD_COOKIE.encode()).hexdigest()[:16] if SC_COOKIES else "guest"
+    key = "search6:" + cookie_scope + ":" + query.lower()
     cached = cache_get(key)
     if cached is not None:
         return remember_tracks([t for t in cached if is_downloadable(t)])
@@ -408,8 +464,9 @@ def download_audio_ytdlp(url):
             "format": "bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio",
             "outtmpl": os.path.join(d, "%(id)s.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
         }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info(url, download=True)
+        with soundcloud_ytdlp_options(opts) as sc_opts:
+            with yt_dlp.YoutubeDL(sc_opts) as ydl:
+                ydl.extract_info(url, download=True)
         files = sorted(glob.glob(os.path.join(d, "*")))
         if not files:
             raise RuntimeError("Download failed")
