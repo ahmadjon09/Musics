@@ -47,7 +47,20 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `STORAGE_CHAT_ID` | no | Private channel/group ID (bot is admin) used to upload tracks for inline mode. Without it, tracks are uploaded to the user's chat with the bot and deleted immediately — so the user must have pressed Start in the bot once. Recommended. |
 | `COBALT_API_URL` | no | Your own cobalt instance for link downloads, e.g. `https://<user>-cobalt.hf.space/`. Without it the bot uses yt-dlp (fewer sites, no carousels). |
 | `COBALT_API_KEY` | no | API key of that instance (sent as `Authorization: Api-Key …`) |
+| `SOUNDCLOUD_COOKIE` | no | SoundCloud browser Cookie header, including `oauth_token`; stored as a Secret. Without it, SoundCloud works as a guest. |
 | `YTDLP_COOKIE_FILE` | no | Path to a private Netscape-format cookies file for yt-dlp, where permitted by the site. Do not commit cookies to the repository. |
+
+### SoundCloud login (optional)
+
+Set `SOUNDCLOUD_COOKIE` as a Space **Secret** (or an environment variable locally)
+with a browser Cookie header from a signed-in SoundCloud session, for example
+`oauth_token=YOUR_TOKEN; other_cookie=value`. Do not commit it or share it in chat.
+Restart the Space after changing it. The account is shared by all bot users, so use a
+dedicated account; anyone using the bot may benefit from its access. yt-dlp receives a
+short-lived, private cookie file, deleted after each SoundCloud operation. If the secret
+is absent, the bot uses guest access; an expired or rejected OAuth token is retried as a
+guest. Cookies do not guarantee access to private, region-blocked, preview-only or
+DRM-protected tracks and may expire.
 
 ### Link downloads (cobalt)
 
