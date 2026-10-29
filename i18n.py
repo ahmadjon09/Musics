@@ -114,14 +114,14 @@ TEXTS = {
         "uz": "Bu trekni yuklab bo'lmadi. Boshqasini tanlang.",
     },
     "protected_removed": {
-        "en": "This track is protected and can't be downloaded. Removed from the list.",
-        "ru": "Этот трек защищён и не может быть скачан. Убран из списка.",
-        "uz": "Bu trek himoyalangan, uni yuklab bo'lmaydi. Ro'yxatdan olib tashlandi.",
+        "en": "This version is unavailable. Try another result, such as a YouTube version.",
+        "ru": "Эта версия недоступна. Попробуйте другой результат, например с YouTube.",
+        "uz": "Bu versiya mavjud emas. Boshqa natijani, masalan, YouTube versiyasini tanlang.",
     },
     "inline_protected": {
-        "en": "This track is protected and can't be sent.",
-        "ru": "Этот трек защищён и не может быть отправлен.",
-        "uz": "Bu trek himoyalangan, uni yuborib bo'lmaydi.",
+        "en": "This version is unavailable. Search for another version.",
+        "ru": "Эта версия недоступна. Найдите другую версию.",
+        "uz": "Bu versiya mavjud emas. Boshqa versiyasini qidiring.",
     },
     "inline_press_start": {
         "en": "Open @{bot} and press Start once, then try again.",
@@ -194,6 +194,16 @@ TEXTS = {
         "en": "This content is unavailable or was deleted.",
         "ru": "Контент недоступен или удалён.",
         "uz": "Kontent mavjud emas yoki o'chirilgan.",
+    },
+    "err_drm": {
+        "en": "This version is DRM-protected. Search for another available version.",
+        "ru": "Эта версия защищена DRM. Поищите другую доступную версию.",
+        "uz": "Bu versiya DRM bilan himoyalangan. Boshqa mavjud versiyasini qidiring.",
+    },
+    "err_region": {
+        "en": "This version is unavailable in the server's region. Try another version.",
+        "ru": "Эта версия недоступна в регионе сервера. Попробуйте другую версию.",
+        "uz": "Bu versiya server hududida mavjud emas. Boshqa versiyasini tanlang.",
     },
     "err_empty": {
         "en": "There is nothing to download in this post.",

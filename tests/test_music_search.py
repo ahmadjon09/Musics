@@ -1,0 +1,506 @@
+import ast
+import functools
+import glob
+import html
+import hashlib
+import logging
+import os
+import re
+import shutil
+import tempfile
+import threading
+import unittest
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from http.cookiejar import MozillaCookieJar
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.parse import parse_qsl, urljoin, urlparse
+
+import requests
+import yt_dlp
+from telebot import types
+
+# Import the actual search/downloader functions without starting the bot or its GPU UI.
+source = ast.parse(Path('app.py').read_text())
+FUNCTIONS = {
+    'soundcloud_ytdlp_options', 'is_soundcloud_url', 'ytdlp_options_for_url', 'sc_get',
+    'format_duration', 'split_artist_title', '_is_usable', '_is_opus', 'pick_transcoding',
+    'track_from_api', 'ProtectedTrackError', 'soundcloud_cookie_scope', 'youtube_cookie_scope',
+    'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
+    '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
+    'youtube_track_from_entry', '_youtube_options', '_search_youtube', '_merge_search_results',
+    'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
+    '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
+    'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_audio_cobalt',
+    '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message',
+}
+module = ast.Module(body=[node for node in source.body
+                          if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in FUNCTIONS],
+                    type_ignores=[])
+
+
+def api_track(number, *, policy='ALLOW', protocol='progressive', preset='mp3_128', mime='audio/mpeg',
+              snipped=False, url=None, original=False):
+    transcoding = {
+        'url': url or f'https://api-v2.soundcloud.com/media/{number}/stream',
+        'preset': preset, 'format': {'protocol': protocol, 'mime_type': mime}, 'snipped': snipped,
+    }
+    return {'id': number, 'title': f'Artist - Song {number}', 'duration': 210000,
+            'permalink_url': f'https://soundcloud.com/artist/song-{number}', 'policy': policy,
+            'downloadable': original, 'has_downloads_left': original,
+            'user': {'username': 'Artist'}, 'media': {'transcodings': [transcoding]}}
+
+
+def youtube_entry(video_id='abcdefghijk', **changes):
+    entry = {'id': video_id, 'title': 'Artist - Song (Official Audio)', 'channel': 'Artist - Topic',
+             'duration': 211}
+    entry.update(changes)
+    return entry
+
+
+class MusicTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.cache = {}
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.http = requests.Session()
+        self.guest_http = requests.Session()
+
+        def cache_get(key, ttl=None):
+            item = self.cache.get(key)
+            if item and (ttl is None or self.now - item[0] < ttl):
+                return item[1]
+            return None
+
+        def cache_set(key, value):
+            self.cache[key] = (self.now, value)
+
+        self.env = {
+            're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
+            'functools': functools, 'html': html, 'types': types,
+            'hashlib': hashlib, 'parse_qsl': parse_qsl, 'urlparse': urlparse, 'urljoin': urljoin,
+            'contextmanager': contextmanager, 'MozillaCookieJar': MozillaCookieJar,
+            'http': self.http, 'sc_guest_http': self.guest_http, 'yt_dlp': yt_dlp,
+            'log': logging.getLogger('test'), 'cache_get': cache_get, 'cache_set': cache_set,
+            'SOUNDCLOUD_COOKIE': '', 'SC_COOKIES': {}, 'YTDLP_COOKIE_FILE': '', 'COBALT_API_URL': '',
+            'SEARCH_LIMIT': 30, 'SEARCH_CACHE_TTL': 1800, 'SEARCH_WAIT_SECONDS': 1,
+            'SC_SEARCH_PAGES': 3, 'UNAVAILABLE_TTL': 3600, 'MAX_TRACK_SECONDS': 1200,
+            'MAX_UPLOAD_BYTES': 49 * 1024 * 1024, 'SC_API': 'https://api-v2.soundcloud.com',
+            'SEARCH_POOL': self.pool, 'SEGMENT_POOL': self.pool, 'YOUTUBE_SEARCH_ENABLED': True, 'wait': wait,
+            'TRACKS_PER_PAGE': 10, 'tracks_count': lambda n: f'{n} tracks',
+            'VIDEO_EXT': {'mp4', 'webm'}, 'PHOTO_EXT': {'jpg', 'jpeg', 'png', 'webp'},
+            'AUDIO_EXT': {'mp3', 'm4a', 'opus'},
+            '_tracks': OrderedDict(), '_tracks_lock': threading.Lock(),
+            '_inline_busy': set(), '_inline_lock': threading.Lock(), 'STORAGE_CHAT_ID': None,
+            'BOT_USERNAME': 'examplebot', 't': lambda key, **kwargs: key,
+            'sc_client_id': lambda refresh=False: 'client-id',
+        }
+        exec(compile(module, 'app.py', 'exec'), self.env)
+
+    def tearDown(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+    def test_full_streams_original_and_opus_but_not_drm_or_previews(self):
+        e = self.env
+        plain = api_track(1)
+        # A BLOCK flag must not discard an actually offered full unencrypted stream.
+        blocked_with_stream = api_track(2, policy='BLOCK')
+        original = api_track(3, policy='SNIP', original=True, snipped=True)
+        opus = api_track(4, protocol='hls', preset='opus_64', mime='audio/ogg; codecs="opus"')
+        encrypted = api_track(5, protocol='ctr-encrypted-hls')
+        preview = api_track(6, snipped=True)
+        preview_url = api_track(7, url='https://api-v2.soundcloud.com/media/preview/7')
+        snip = api_track(8, policy='SNIP')
+        abr = api_track(9, preset='abr_160')
+        result = e['_tracks_from_collection']([plain, blocked_with_stream, original, opus,
+                                               encrypted, preview, preview_url, snip, abr])
+        self.assertEqual([t['id'] for t in result], ['1', '2', '3', '4'])
+        self.assertTrue(e['_is_opus'](result[-1]['transcodings'][0]))
+        self.assertEqual(result[2]['policy'], 'SNIP')
+        self.assertTrue(result[2]['has_original'])
+
+    def test_pagination_deduplicates_and_scopes_next_page(self):
+        e = self.env
+        pages = [
+            {'collection': [api_track(1, protocol='cbc-encrypted-hls'), api_track(2, snipped=True)],
+             'next_href': 'https://api-v2.soundcloud.com/search/tracks?offset=2&q=wrong&client_id=old'},
+            {'collection': [api_track(3), api_track(3), api_track(4, preset='opus_64', mime='audio/opus')],
+             'next_href': 'https://api-v2.soundcloud.com/search/tracks?offset=4'},
+            {'collection': [api_track(5)], 'next_href': None},
+        ]
+        calls = []
+
+        def fetch(params):
+            calls.append(dict(params))
+            return pages[len(calls) - 1]
+
+        found = e['_search_pages']('my song', 3, fetch)
+        self.assertEqual([t['id'] for t in found], ['3', '4', '5'])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1]['offset'], '2')
+        self.assertEqual(calls[1]['q'], 'my song')
+        self.assertNotIn('client_id', calls[1])
+        self.assertEqual(calls[0]['limit'], 50)
+        for bad in ('http://api-v2.soundcloud.com/search/tracks?offset=2',
+                    'https://api-v2.soundcloud.com.evil.test/search/tracks?offset=2',
+                    'https://api-v2.soundcloud.com@evil.test/search/tracks?offset=2',
+                    'https://api-v2.soundcloud.com:444/search/tracks?offset=2',
+                    'https://api-v2.soundcloud.com/users/me?offset=2'):
+            self.assertIsNone(e['_soundcloud_next_params'](bad, 'my song', 50))
+
+    def test_partial_page_failure_keeps_usable_tracks(self):
+        pages = iter([{'collection': [api_track(1)],
+                       'next_href': 'https://api-v2.soundcloud.com/search/tracks?offset=1'}])
+        def fetch(_):
+            try:
+                return next(pages)
+            except StopIteration:
+                raise requests.Timeout()
+        self.assertEqual([t['id'] for t in self.env['_search_pages']('x', 4, fetch)], ['1'])
+
+    def test_guest_search_is_separate_and_guest_track_downloads_without_cookie(self):
+        e = self.env
+        e['SOUNDCLOUD_COOKIE'] = 'oauth_token=private'
+        e['SC_COOKIES'] = {'oauth_token': 'private'}
+        authed = e['_tracks_from_collection']([api_track(1)])
+        guest = e['_tracks_from_collection']([api_track(1), api_track(2)], guest=True)
+        e['_search_api'] = Mock(side_effect=[authed, guest])
+        tracks = e['search_soundcloud']('song', limit=2)
+        self.assertEqual([t['id'] for t in tracks], ['1', 'sg_2'])
+        self.assertEqual(tracks[1]['auth_mode'], 'guest')
+        self.assertTrue(e['_search_api'].call_args_list[1].kwargs['guest'])
+        e['download_audio_direct'] = Mock(side_effect=RuntimeError('try extractor'))
+        e['download_audio_ytdlp'] = Mock(return_value=(b'audio', 'mp3'))
+        self.assertEqual(e['download_audio'](tracks[1]), (b'audio', 'mp3'))
+        self.assertTrue(e['download_audio_ytdlp'].call_args.kwargs['guest'])
+
+    def test_guest_and_account_ids_are_distinct_and_restore_as_guest(self):
+        e = self.env
+        authenticated = e['_tracks_from_collection']([api_track(9)])[0]
+        guest = e['_tracks_from_collection']([api_track(9)], guest=True)[0]
+        e['remember_tracks']([authenticated, guest])
+        self.assertEqual(e['get_track']('9')['id'], '9')
+        self.assertEqual(e['get_track']('sg_9')['auth_mode'], 'guest')
+        e['_tracks'].clear()
+        e['sc_get'] = Mock(return_value=api_track(9))
+        restored = e['get_track']('sg_9')
+        self.assertEqual(restored['id'], 'sg_9')
+        self.assertEqual(e['sc_get'].call_args.args[0], 'https://api-v2.soundcloud.com/tracks/9')
+        self.assertTrue(e['sc_get'].call_args.kwargs['_guest'])
+        e['sc_get'].return_value = {'collection': [api_track(10)]}
+        related = e['related_tracks']('sg_9')
+        self.assertEqual(related[0]['id'], 'sg_10')
+        self.assertTrue(e['sc_get'].call_args.kwargs['_guest'])
+        self.assertIn('/tracks/9/related', e['sc_get'].call_args.args[0])
+
+    def test_explicit_guest_sc_get_does_not_send_oauth_or_cookies(self):
+        e = self.env
+        e['SC_COOKIES'] = {'oauth_token': 'private'}
+        self.http.cookies.set('oauth_token', 'private', domain='.soundcloud.com', path='/', secure=True)
+        response = Mock(status_code=200)
+        response.json.return_value = {'ok': True}
+        self.guest_http.get = Mock(return_value=response)
+        self.http.get = Mock(side_effect=AssertionError('authenticated session used'))
+        self.assertEqual(e['sc_get']('https://api-v2.soundcloud.com/search', _guest=True), {'ok': True})
+        self.assertEqual(self.guest_http.get.call_args.kwargs['headers'], {})
+        self.assertEqual(len(self.guest_http.cookies), 0)
+
+    def test_guest_direct_stream_and_segments_never_use_the_login_session(self):
+        e = self.env
+        track = e['_tracks_from_collection']([api_track(1, protocol='hls')], guest=True)[0]
+        e['sc_get'] = Mock(return_value={'url': 'https://soundcloud.com/guest/playlist.m3u8'})
+        self.http.get = Mock(side_effect=AssertionError('authenticated session used'))
+        response = Mock(text='#EXTM3U\nsegment1.mp3\nsegment2.mp3')
+        self.guest_http.get = Mock(return_value=response)
+        e['fetch_bytes'] = Mock(side_effect=lambda url, guest=False: (url + str(guest)).encode())
+        e['clean_mp3_segment'] = lambda data: data
+        data, ext = e['download_audio_direct'](track)
+        self.assertEqual(ext, 'mp3')
+        self.assertIn(b'segment1.mp3True', data)
+        self.assertIn(b'segment2.mp3True', data)
+        self.assertTrue(e['sc_get'].call_args.kwargs['_guest'])
+        self.assertEqual(e['fetch_bytes'].call_count, 2)
+        self.assertTrue(all(call.kwargs['guest'] for call in e['fetch_bytes'].call_args_list))
+
+    def test_yt_dlp_soundcloud_search_uses_account_headers(self):
+        e = self.env
+        e['SC_COOKIES'] = {'oauth_token': 'secret'}
+        self.http.cookies.set('oauth_token', 'secret', domain='.soundcloud.com', path='/', secure=True)
+        ie = Mock()
+        ie._HEADERS = {'Authorization': 'OAuth secret'}
+        ie._call_api.return_value = {'collection': [api_track(1)]}
+        ydl = Mock()
+        ydl.__enter__ = Mock(return_value=ydl)
+        ydl.__exit__ = Mock(return_value=False)
+        ydl.get_info_extractor.return_value = ie
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=lambda opts: ydl)
+        self.assertEqual([t['id'] for t in e['_search_ytdlp']('song', 1)], ['1'])
+        args, kwargs = ie._call_api.call_args
+        self.assertEqual(args[0], 'https://api-v2.soundcloud.com/search/tracks')
+        self.assertEqual(kwargs['headers'], {'Authorization': 'OAuth secret'})
+
+    def test_unavailable_cache_is_bounded_and_account_scoped(self):
+        e = self.env
+        track = e['track_from_api'](api_track(1))
+        e['mark_protected'](track)
+        self.assertFalse(e['is_downloadable'](track))
+        e['SOUNDCLOUD_COOKIE'] = 'oauth_token=new'
+        e['SC_COOKIES'] = {'oauth_token': 'new'}
+        self.assertTrue(e['is_downloadable'](track))
+        e['mark_protected'](track)
+        self.assertFalse(e['is_downloadable'](track))
+        guest = {**track, 'auth_mode': 'guest'}
+        self.assertFalse(e['is_downloadable'](guest))  # old guest marker, not new account marker
+        self.now += 3601
+        self.assertTrue(e['is_downloadable'](track))
+        self.assertTrue(e['is_downloadable'](guest))
+
+    def test_youtube_unavailable_scope_changes_when_cookie_file_changes(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry())
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, 'cookies.txt')
+            path.write_text('old-cookie')
+            e['YTDLP_COOKIE_FILE'] = str(path)
+            e['mark_protected'](track)
+            self.assertFalse(e['is_downloadable'](track))
+            path.write_text('new-cookie-with-different-size')
+            self.assertTrue(e['is_downloadable'](track))
+
+    def test_cookie_files_are_private_copies_and_domains_are_separate(self):
+        e = self.env
+        e['SC_COOKIES'] = {'oauth_token': 'soundcloud-secret'}
+        self.http.cookies.set('oauth_token', 'soundcloud-secret', domain='.soundcloud.com', path='/', secure=True)
+        with tempfile.TemporaryDirectory() as d:
+            original = Path(d, 'cookies.txt')
+            original.write_text('# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tyt-secret\n')
+            e['YTDLP_COOKIE_FILE'] = str(original)
+            before = original.read_text()
+            with e['ytdlp_options_for_url']('https://www.youtube.com/watch?v=abcdefghijk', {}) as opts:
+                yt_path = Path(opts['cookiefile'])
+                self.assertNotEqual(yt_path, original)
+                self.assertEqual(yt_path.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('soundcloud-secret', yt_path.read_text())
+                yt_path.write_text('yt-dlp updated copy')
+            self.assertFalse(yt_path.exists())
+            self.assertEqual(original.read_text(), before)
+            with e['ytdlp_options_for_url']('https://api-v2.soundcloud.com/tracks/1', {}) as opts:
+                sc_path = Path(opts['cookiefile'])
+                jar = MozillaCookieJar(str(sc_path)); jar.load(ignore_discard=True, ignore_expires=True)
+                self.assertEqual([(c.name, c.domain) for c in jar], [('oauth_token', '.soundcloud.com')])
+            self.assertFalse(sc_path.exists())
+            with e['ytdlp_options_for_url']('https://soundcloud.com/a/b', {'x': 1}, guest=True) as opts:
+                self.assertEqual(opts, {'x': 1})
+            with e['ytdlp_options_for_url']('https://soundcloud.com.evil.test/', {}) as opts:
+                self.assertNotIn('soundcloud-secret', Path(opts['cookiefile']).read_text())
+
+    def test_youtube_search_metadata_filter_and_cache(self):
+        e = self.env
+        entries = [youtube_entry(), youtube_entry(), youtube_entry('12345678901', duration=1500),
+                   youtube_entry('23456789012', is_live=True), youtube_entry('34567890123', availability='private'),
+                   youtube_entry('not-an-id'), youtube_entry('45678901234', duration=None),
+                   youtube_entry('56789012345', title='Another song')]
+        extractor = Mock()
+        extractor.__enter__ = Mock(return_value=extractor)
+        extractor.__exit__ = Mock(return_value=False)
+        extractor.extract_info.return_value = {'entries': entries}
+        ydl_factory = Mock(return_value=extractor)
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=ydl_factory)
+        tracks = e['_search_youtube']('artist song', 5)
+        self.assertEqual([t['id'] for t in tracks], ['yt_abcdefghijk', 'yt_56789012345'])
+        self.assertEqual(tracks[0]['url'], 'https://www.youtube.com/watch?v=abcdefghijk')
+        self.assertEqual((tracks[0]['artist'], tracks[0]['title']), ('Artist', 'Song (Official Audio)'))
+        self.assertEqual(ydl_factory.call_args.args[0]['extract_flat'], 'in_playlist')
+        self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch'))
+        self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
+        self.assertEqual(ydl_factory.call_count, 1)
+
+    def test_merge_and_provider_failure_do_not_hide_other_results(self):
+        e = self.env
+        sc = e['_tracks_from_collection']([api_track(1), api_track(2), api_track(3)])
+        yt = [e['youtube_track_from_entry'](youtube_entry()),
+              e['youtube_track_from_entry'](youtube_entry('12345678901'))]
+        e['search_soundcloud'] = Mock(return_value=sc)
+        e['_search_youtube'] = Mock(return_value=yt)
+        found = e['search_tracks']('song', limit=5)
+        self.assertEqual([t['id'] for t in found], ['1', '2', 'yt_abcdefghijk', '3', 'yt_12345678901'])
+        e['search_soundcloud'] = Mock(side_effect=RuntimeError('offline'))
+        self.assertEqual([t['id'] for t in e['search_tracks']('song')], ['yt_abcdefghijk', 'yt_12345678901'])
+        e['search_soundcloud'] = Mock(return_value=sc)
+        e['_search_youtube'] = Mock(side_effect=RuntimeError('offline'))
+        self.assertEqual([t['id'] for t in e['search_tracks']('song')], ['1', '2', '3'])
+        e['search_soundcloud'] = Mock(side_effect=RuntimeError('offline'))
+        with self.assertRaises(RuntimeError):
+            e['search_tracks']('song')
+
+    def test_slow_provider_does_not_block_a_successful_other_provider(self):
+        e = self.env
+        track = e['_tracks_from_collection']([api_track(1)])[0]
+        release = threading.Event()
+        e['SEARCH_WAIT_SECONDS'] = 0.05
+        e['search_soundcloud'] = Mock(return_value=[track])
+        def slow_youtube(*args):
+            release.wait(2)
+            return []
+        e['_search_youtube'] = slow_youtube
+        try:
+            self.assertEqual(e['search_tracks']('song'), [track])
+        finally:
+            release.set()
+
+    def test_empty_partial_search_reports_failure_instead_of_no_matches(self):
+        e = self.env
+        e['search_soundcloud'] = Mock(return_value=[])
+        e['_search_youtube'] = Mock(side_effect=RuntimeError('offline'))
+        with self.assertRaises(RuntimeError):
+            e['search_tracks']('song')
+        e['_search_youtube'] = Mock(return_value=[])
+        self.assertEqual(e['search_tracks']('song'), [])
+
+    def test_youtube_track_can_be_restored_for_inline_after_restart(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry())
+        e['remember_tracks']([track])
+        e['_tracks'].clear()
+        self.assertEqual(e['get_track']('yt_abcdefghijk'), track)
+        self.assertLess(len('il:' + track['id']), 64)
+        self.assertLess(len('sim_' + track['id']), 64)
+
+    def test_youtube_label_is_visible_and_similar_excludes_itself(self):
+        e = self.env
+        sc = e['_tracks_from_collection']([api_track(1)])[0]
+        yt = e['youtube_track_from_entry'](youtube_entry())
+        text, keyboard = e['results_page']([sc, yt], 1, 'Results')
+        self.assertEqual(text.count('<i>YouTube</i>'), 1)
+        self.assertEqual([button.callback_data for button in keyboard.keyboard[0]], ['dl:0', 'dl:1'])
+        e['remember_tracks']([yt])
+        e['search_tracks'] = Mock(return_value=[yt, sc])
+        self.assertEqual(e['related_tracks'](yt['id']), [sc])
+        self.assertEqual(e['search_tracks'].call_args.args[0], 'Artist')
+
+    def test_inline_protection_is_cached_without_hiding_it_forever(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry())
+        e['get_track'] = Mock(return_value=track)
+        e['file_id_for_inline'] = Mock(side_effect=e['ProtectedTrackError']('DRM'))
+        e['bot'] = Mock()
+        e['fill_inline_message'](track['id'], 'inline-message', 123)
+        self.assertFalse(e['is_downloadable'](track))
+        e['bot'].edit_message_text.assert_called_once_with('inline_protected', inline_message_id='inline-message')
+        self.assertEqual(e['_inline_busy'], set())
+        self.now += 3601
+        self.assertTrue(e['is_downloadable'](track))
+
+    def test_audio_routing_opus_original_youtube_and_protection(self):
+        e = self.env
+        opus = e['track_from_api'](api_track(1, protocol='hls', preset='opus_64', mime='audio/opus'))
+        e['download_audio_direct'] = Mock(side_effect=AssertionError('opus should use yt-dlp'))
+        e['download_audio_ytdlp'] = Mock(return_value=(b'mp3', 'mp3'))
+        self.assertEqual(e['download_audio'](opus), (b'mp3', 'mp3'))
+        self.assertEqual(e['download_audio_ytdlp'].call_args.kwargs['source'], 'soundcloud')
+        e['download_audio_direct'].assert_not_called()
+        original = e['track_from_api'](api_track(2, policy='SNIP', original=True, snipped=True))
+        e['download_audio'](original)
+        self.assertTrue(e['download_audio_ytdlp'].call_args.kwargs['original_only'])
+        youtube = e['youtube_track_from_entry'](youtube_entry())
+        e['download_audio'](youtube)
+        self.assertEqual(e['download_audio_ytdlp'].call_args.kwargs['source'], 'youtube')
+        e['download_audio_ytdlp'].side_effect = yt_dlp.utils.DownloadError('This video is DRM protected')
+        with self.assertRaises(e['ProtectedTrackError']):
+            e['download_audio'](youtube)
+        e['download_audio_ytdlp'].side_effect = yt_dlp.utils.DownloadError('HTTP Error 503: Service Unavailable')
+        with self.assertRaises(yt_dlp.utils.DownloadError):
+            e['download_audio'](youtube)
+
+    def test_youtube_can_use_configured_cobalt_when_extractor_fails(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry())
+        e['COBALT_API_URL'] = 'https://cobalt.example/'
+        e['download_audio_ytdlp'] = Mock(side_effect=yt_dlp.utils.DownloadError('Sign in to confirm'))
+        e['_audio_cobalt'] = Mock(return_value=b'cobalt mp3')
+        self.assertEqual(e['download_audio'](track), (b'cobalt mp3', 'mp3'))
+        e['_audio_cobalt'].assert_called_once_with(track['url'])
+        e['download_audio_ytdlp'].side_effect = yt_dlp.utils.DownloadError('This video is DRM protected')
+        e['_audio_cobalt'].side_effect = RuntimeError('also unavailable')
+        with self.assertRaises(e['ProtectedTrackError']):
+            e['download_audio'](track)
+
+    def test_cobalt_audio_supports_redirect_and_picker_without_changing_media_behavior(self):
+        e = self.env
+        e['cobalt_request'] = Mock(return_value={'status': 'redirect', 'url': 'https://cdn.test/audio'})
+        e['fetch_limited'] = Mock(return_value=(b'mp3', 'audio/mpeg'))
+        self.assertEqual(e['_audio_cobalt']('https://youtube.com/watch?v=abcdefghijk'), b'mp3')
+        self.assertEqual(e['cobalt_request'].call_args.kwargs['downloadMode'], 'audio')
+        e['cobalt_request'].return_value = {'status': 'picker', 'audio': 'https://cdn.test/slide-audio'}
+        self.assertEqual(e['_audio_cobalt']('https://video.test/post'), b'mp3')
+        self.assertEqual(e['fetch_limited'].call_args.args[0], 'https://cdn.test/slide-audio')
+        e['cobalt_request'].return_value = {'status': 'picker'}
+        with self.assertRaises(e['MediaError']):
+            e['_audio_cobalt']('https://video.test/post')
+
+    def test_ytdlp_download_never_selects_soundcloud_preview_and_converts_opus(self):
+        e = self.env
+        recorded = {}
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                recorded.update(options)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                Path(recorded['outtmpl'].replace('%(ext)s', 'opus')).write_bytes(b'opus')
+                return {'id': '1'}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        e['to_mp3'] = Mock(return_value=b'converted')
+        data, ext = e['download_audio_ytdlp']('https://soundcloud.com/a/b')
+        self.assertEqual((data, ext), (b'converted', 'mp3'))
+        e['to_mp3'].assert_called_once_with(b'opus')
+        selector = yt_dlp.YoutubeDL({'quiet': True}).build_format_selector(recorded['format'])
+        preview = {'format_id': 'hls_mp3_128k_preview', 'ext': 'mp3', 'vcodec': 'none', 'acodec': 'mp3'}
+        context = {'formats': [preview], 'incomplete_formats': False, 'has_merged_format': False}
+        self.assertEqual(list(selector(context)), [])
+        full = {**preview, 'format_id': 'hls_mp3_128k'}
+        context['formats'] = [preview, full]
+        self.assertEqual(list(selector(context))[0]['format_id'], 'hls_mp3_128k')
+
+    def test_soundcloud_link_fallback_uses_the_sc_cookie_and_rejects_previews(self):
+        e = self.env
+        e['SC_COOKIES'] = {'oauth_token': 'soundcloud-secret'}
+        self.http.cookies.set('oauth_token', 'soundcloud-secret', domain='.soundcloud.com', path='/', secure=True)
+        e['_pinterest_photo'] = Mock(return_value=None)
+        seen = {}
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                seen.update(options)
+                seen['cookie_contents'] = Path(options['cookiefile']).read_text()
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                path = seen['outtmpl'].replace('%(autonumber)03d', '001').replace('%(ext)s', 'mp3')
+                Path(path).write_bytes(b'song')
+                return {'title': 'Song'}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        result = e['_media_ytdlp']('https://soundcloud.com/artist/song')
+        self.assertEqual(result['items'][0]['kind'], 'audio')
+        self.assertEqual(result['items'][0]['data'], b'song')
+        self.assertIn('format_id!*="preview"', seen['format'])
+        self.assertIn('soundcloud-secret', seen['cookie_contents'])
+        self.assertFalse(Path(seen['cookiefile']).exists())
+
+    def test_drm_and_region_link_errors_are_clear(self):
+        e = self.env
+        self.assertEqual(e['_ytdlp_error']('ERROR: This video is DRM protected').key, 'err_drm')
+        self.assertEqual(e['_ytdlp_error']('This video is not available in your country').key, 'err_region')
+        self.assertIsNone(e['_availability_reason']('HTTP Error 503: Service Unavailable'))
+        with self.assertRaises(RuntimeError):
+            e['parse_m3u8']('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\nsegment.ts', 'https://example.test/')
+
+
+if __name__ == '__main__':
+    unittest.main()
