@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qsl, urljoin, urlparse
 
+from instagram_media import InstagramMediaIE, is_instagram_post
+
 import requests
 import yt_dlp
 from telebot import types
@@ -64,6 +66,31 @@ def youtube_entry(video_id='abcdefghijk', **changes):
 
 
 class MusicTests(unittest.TestCase):
+    def test_instagram_download_uses_photo_adapter_and_full_carousel_limit(self):
+        e = self.env
+        seen = {}
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                seen.update(options)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def add_info_extractor(self, extractor):
+                seen['extractor'] = type(extractor).__name__
+            def extract_info(self, url, download=True, ie_key=None):
+                seen['ie_key'] = ie_key
+                Path(seen['outtmpl'].replace('%(autonumber)03d', '001').replace('%(ext)s', 'jpg')).write_bytes(b'photo')
+                return {'title': 'Instagram photo'}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        e['_pinterest_photo'] = Mock(return_value=None)
+        result = e['_media_ytdlp']('https://www.instagram.com/p/abc/')
+        self.assertEqual(result['items'][0]['kind'], 'photo')
+        self.assertEqual(seen['extractor'], 'InstagramMediaIE')
+        self.assertEqual(seen['ie_key'], 'InstagramMedia')
+        self.assertEqual(seen['playlistend'], 30)
+        self.assertEqual(seen['format'], 'best/bestvideo')
+
     def test_music_search_filters(self):
         e = self.env
         for changes in ({'duration': 49}, {'duration': 1200},
@@ -96,7 +123,8 @@ class MusicTests(unittest.TestCase):
             self.cache[key] = (self.now, value)
 
         self.env = {
-            're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
+            'InstagramMediaIE': InstagramMediaIE, 'is_instagram_post': is_instagram_post,
+            'MAX_CAROUSEL_ITEMS': 30, 're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
             'functools': functools, 'html': html, 'types': types,
             'hashlib': hashlib, 'parse_qsl': parse_qsl, 'urlparse': urlparse, 'urljoin': urljoin,
             'contextmanager': contextmanager, 'MozillaCookieJar': MozillaCookieJar,

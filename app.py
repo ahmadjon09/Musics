@@ -47,6 +47,7 @@ from telebot import apihelper, types
 
 from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
+from instagram_media import InstagramMediaIE, is_instagram_post
 
 try:
     import torch
@@ -1303,7 +1304,7 @@ def _media_ytdlp_once(url, proxy):
                        "bv*[height<=720]+ba/b[height<=720]/b"),
             "merge_output_format": "mp4",
             "max_filesize": MAX_UPLOAD_BYTES,
-            "playlistend": 10,
+            "playlistend": MAX_CAROUSEL_ITEMS,
             "match_filter": yt_dlp.utils.match_filter_func("!is_live & duration <=? 3600"),
             "socket_timeout": 20,
             "retries": 2,
@@ -1316,14 +1317,22 @@ def _media_ytdlp_once(url, proxy):
                              "logger": _YTDLP_PROXY_LOGGER})
         if is_soundcloud_url(url):
             opts["format"] = 'bestaudio[format_id!*="preview"]'
+        if is_instagram_post(url):
+            # Photos are video-only formats in our adapter; no audio merge needed.
+            opts["format"] = "best/bestvideo"
         with ytdlp_options_for_url(url, opts) as cookie_opts:
             photo = _pinterest_photo(url, cookie_opts)
             if photo:
                 return photo
             with yt_dlp.YoutubeDL(cookie_opts) as ydl:
-                info = ydl.extract_info(url, download=True) or {}
+                if is_instagram_post(url):
+                    ydl.add_info_extractor(InstagramMediaIE(ydl))
+                    info = ydl.extract_info(url, download=True, ie_key=InstagramMediaIE.ie_key()) or {}
+                else:
+                    info = ydl.extract_info(url, download=True) or {}
         files = sorted(f for f in glob.glob(os.path.join(d, "*"))
-                       if not f.endswith((".part", ".ytdl", ".json", ".temp")))
+                       if not f.endswith((".part", ".ytdl", ".json", ".temp"))
+                       and not re.search(r"\.f[\w-]+\.[^.]+$", f))
         if not files:
             formats = info.get("requested_formats") or [info]
             size = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in formats)

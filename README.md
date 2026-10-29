@@ -208,3 +208,20 @@ lesson/tutorial/podcast keywords (Uzbek, Russian and English). This is a heurist
 perfect content recognition; some legitimate music may be excluded. Direct social/video
 link downloads are unaffected. Only YouTube search keys are refreshed for the new filter;
 existing Telegram upload caches are preserved.
+
+### YouTube and Instagram link-download requirements
+
+Install the full `requirements.txt` after updating: YouTube needs both yt-dlp's
+`default` extra (the EJS challenge solver) and a supported JavaScript runtime.
+`nodejs-wheel` supplies a current Node.js even when the host's apt `nodejs` is old;
+the environment's Python scripts directory must be on PATH (as on Spaces or an
+activated virtualenv). `curl-cffi` enables browser impersonation used by Instagram.
+FFmpeg is still required for merging YouTube video and audio streams.
+
+The Instagram fallback extends yt-dlp to keep original photo slides as well as
+videos, including mixed carousels (up to 30 items), rather than downloading video
+thumbnails. Public posts may still require valid Instagram cookies when Instagram
+rate-limits the hosting IP. Supply a private Netscape jar via `YTDLP_COOKIE_FILE`
+(Instagram cookies for Instagram, YouTube cookies for YouTube); never commit it.
+YouTube bot checks/IP blocks may likewise require cookies and a working
+`YOUTUBE_PROXY`. Dependencies alone cannot bypass provider-side restrictions.
