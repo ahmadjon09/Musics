@@ -190,3 +190,38 @@ BOT_TOKEN=... python app.py
 ```
 
 Check out the configuration reference at https://huggingface.co/docs/hub/spaces-config-reference
+
+### Persistent cache (survives rebuilds)
+
+The bot saves cache updates atomically before returning, including Telegram file IDs.
+On Hugging Face, **enable persistent storage mounted at `/data`**; the bot automatically
+uses `/data/musics/cache.json`. Alternatively set `CACHE_FILE` to an absolute path on
+an existing persistent volume. An ordinary build/container filesystem is ephemeral:
+setting a path alone does not make it persistent. With no volume the bot logs a warning.
+Existing local `cache.json` is migrated when the persistent destination is first used;
+cache already deleted by a previous rebuild cannot be recovered. Keep this file private
+and out of Git. The same Telegram bot token is needed to reuse cached file IDs.
+
+Music search excludes tracks shorter than 50 seconds on both providers. YouTube search
+also excludes videos over 10 minutes, titles over 140 characters, emoji titles and common
+lesson/tutorial/podcast keywords (Uzbek, Russian and English). This is a heuristic, not
+perfect content recognition; some legitimate music may be excluded. Direct social/video
+link downloads are unaffected. Only YouTube search keys are refreshed for the new filter;
+existing Telegram upload caches are preserved.
+
+### YouTube and Instagram link-download requirements
+
+Install the full `requirements.txt` after updating: YouTube needs both yt-dlp's
+`default` extra (the EJS challenge solver) and a supported JavaScript runtime.
+`nodejs-wheel` supplies a current Node.js even when the host's apt `nodejs` is old;
+the environment's Python scripts directory must be on PATH (as on Spaces or an
+activated virtualenv). `curl-cffi` enables browser impersonation used by Instagram.
+FFmpeg is still required for merging YouTube video and audio streams.
+
+The Instagram fallback extends yt-dlp to keep original photo slides as well as
+videos, including mixed carousels (up to 30 items), rather than downloading video
+thumbnails. Public posts may still require valid Instagram cookies when Instagram
+rate-limits the hosting IP. Supply a private Netscape jar via `YTDLP_COOKIE_FILE`
+(Instagram cookies for Instagram, YouTube cookies for YouTube); never commit it.
+YouTube bot checks/IP blocks may likewise require cookies and a working
+`YOUTUBE_PROXY`. Dependencies alone cannot bypass provider-side restrictions.
