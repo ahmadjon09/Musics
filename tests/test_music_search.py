@@ -32,7 +32,7 @@ FUNCTIONS = {
     'track_from_api', 'ProtectedTrackError', 'soundcloud_cookie_scope', 'youtube_cookie_scope',
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
-    'youtube_track_from_entry', '_youtube_options', '_search_youtube', '_merge_search_results',
+    'is_music_video', 'youtube_track_from_entry', '_youtube_options', '_search_youtube', '_merge_search_results',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
     '_download_audio_ytdlp_once', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
     'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_media_ytdlp_once',
@@ -64,6 +64,21 @@ def youtube_entry(video_id='abcdefghijk', **changes):
 
 
 class MusicTests(unittest.TestCase):
+    def test_music_search_filters(self):
+        e = self.env
+        for changes in ({'duration': 49}, {'duration': 1200},
+                        {'title': 'Python dars 1'}, {'title': 'Guitar tutorial'},
+                        {'title': 'Урок математики'}, {'title': 'Song 🔥'},
+                        {'title': 'A' * 141}):
+            self.assertIsNone(e['youtube_track_from_entry'](youtube_entry(**changes)), changes)
+        for seconds in (50, 600):
+            self.assertIsNotNone(e['youtube_track_from_entry'](youtube_entry(duration=seconds)))
+        track = e['track_from_api'](api_track(1))
+        track['duration'] = 49
+        self.assertFalse(e['is_downloadable'](track))
+        track['duration'] = 50
+        self.assertTrue(e['is_downloadable'](track))
+
     def setUp(self):
         self.now = 1000
         self.cache = {}
@@ -92,6 +107,7 @@ class MusicTests(unittest.TestCase):
             '_YTDLP_PROXY_LOGGER': SimpleNamespace(debug=Mock(), warning=Mock(), error=Mock()),
             'SEARCH_LIMIT': 30, 'SEARCH_CACHE_TTL': 1800, 'SEARCH_WAIT_SECONDS': 1,
             'SC_SEARCH_PAGES': 3, 'UNAVAILABLE_TTL': 3600, 'MAX_TRACK_SECONDS': 1200,
+            'MIN_TRACK_SECONDS': 50, 'MAX_YOUTUBE_MUSIC_SECONDS': 600,
             'MAX_UPLOAD_BYTES': 49 * 1024 * 1024, 'SC_API': 'https://api-v2.soundcloud.com',
             'SEARCH_POOL': self.pool, 'SEGMENT_POOL': self.pool, 'YOUTUBE_SEARCH_ENABLED': True, 'wait': wait,
             'TRACKS_PER_PAGE': 10, 'tracks_count': lambda n: f'{n} tracks',

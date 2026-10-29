@@ -68,7 +68,10 @@ TELEGRAM_API_URL = os.getenv("TELEGRAM_API_URL", "").strip().rstrip("/")
 # on CPU by default (a few ms); the Gradio "Identify" tab uses the GPU.
 BOT_USE_GPU = os.getenv("BOT_USE_GPU", "0") == "1"
 
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.json")
+# /data must be a mounted persistent volume on Hugging Face Spaces.
+_LEGACY_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.json")
+CACHE_FILE = os.path.abspath(os.path.expanduser(os.getenv("CACHE_FILE", "").strip() or
+    ("/data/musics/cache.json" if os.path.isdir("/data") else _LEGACY_CACHE_FILE)))
 CACHE_TTL = 24 * 60 * 60  # 24 hours
 
 SAMPLE_RATE = 16000
@@ -80,7 +83,9 @@ SEARCH_WAIT_SECONDS = 10
 SC_SEARCH_PAGES = 3
 UNAVAILABLE_TTL = 60 * 60
 TRACKS_PER_PAGE = 10
+MIN_TRACK_SECONDS = 50
 MAX_TRACK_SECONDS = 20 * 60
+MAX_YOUTUBE_MUSIC_SECONDS = 10 * 60
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # Telegram bots can send files up to 50 MB
 MAX_GETFILE_BYTES = 20 * 1024 * 1024  # ...and download files up to 20 MB
 
@@ -116,17 +121,23 @@ if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
 
 _cache_lock = threading.Lock()
 try:
-    with open(CACHE_FILE, encoding="utf-8") as f:
+    load_path = CACHE_FILE if os.path.exists(CACHE_FILE) else _LEGACY_CACHE_FILE
+    with open(load_path, encoding="utf-8") as f:
         _cache = json.load(f)
+    if not isinstance(_cache, dict):
+        raise ValueError("Cache must be an object")
     log.info("📦 Loaded %d cache entries", len(_cache))
 except (OSError, ValueError):
     _cache = {}
 
 
 def _save_cache():
+    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
     tmp = CACHE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(_cache, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, CACHE_FILE)
 
 
@@ -138,28 +149,24 @@ def cache_get(key, ttl=CACHE_TTL):
     return None
 
 
-_cache_dirty = threading.Event()
-
-
-def _cache_saver():
-    while True:
-        _cache_dirty.wait()
-        time.sleep(3)  # batch writes
-        _cache_dirty.clear()
-        with _cache_lock:
-            try:
-                _save_cache()
-            except OSError as e:
-                log.warning("Failed to save cache: %s", e)
-
-
-threading.Thread(target=_cache_saver, daemon=True, name="cache-saver").start()
-
-
 def cache_set(key, value):
     with _cache_lock:
         _cache[key] = {"v": value, "t": time.time()}
-    _cache_dirty.set()
+        # Save before returning: rebuilds/stops can kill a daemon's pending writes.
+        try:
+            _save_cache()
+        except OSError as e:
+            log.warning("Failed to save cache: %s", e)
+
+
+# Migrate the old local cache when a persistent volume is first configured.
+if _cache and not os.path.exists(CACHE_FILE):
+    try:
+        _save_cache()
+    except OSError as e:
+        log.warning("Failed to migrate cache: %s", e)
+if CACHE_FILE == _LEGACY_CACHE_FILE:
+    log.warning("Cache uses ephemeral app storage; mount persistent storage and set CACHE_FILE to survive rebuilds")
 
 
 def cache_size():
@@ -483,13 +490,13 @@ def mark_protected(track):
 
 
 def is_downloadable(track):
-    if not track.get("url") or track.get("duration", 0) > MAX_TRACK_SECONDS:
+    if not track.get("url") or not MIN_TRACK_SECONDS <= track.get("duration", 0) <= MAX_TRACK_SECONDS:
         return False
     if cache_get(unavailable_key(track), ttl=UNAVAILABLE_TTL):
         return False
     if track.get("source") == "youtube":
         # Flat search metadata cannot prove that a video will play; extraction checks later.
-        return True
+        return is_music_video(track.get("name") or track.get("title") or "", track.get("duration", 0))
     if track.get("has_original"):
         return True
     if track.get("policy") == "SNIP":
@@ -603,6 +610,22 @@ def search_soundcloud(query, limit=SEARCH_LIMIT):
     return remember_tracks(tracks)
 
 
+def is_music_video(title, duration):
+    """Conservative search-only heuristic; direct video links are not restricted."""
+    if not MIN_TRACK_SECONDS <= duration <= MAX_YOUTUBE_MUSIC_SECONDS:
+        return False
+    if not title.strip() or len(title) > 140:
+        return False
+    # Emoji-heavy clickbait, shorts and ordinary educational/spoken videos.
+    if re.search(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", title):
+        return False
+    return not re.search(
+        r"(?i)(?<!\w)(?:tutorials?|lessons?|lectures?|podcasts?|interviews?|vlogs?|"
+        r"webinars?|courses?|dars(?:lar|lik)?|saboq|maruza|ma['’]?ruza|"
+        r"урок\w*|лекци\w*|подкаст\w*|интервью|обучени\w*|"
+        r"shorts?|prank|reaction)(?!\w)", title)
+
+
 def youtube_track_from_entry(entry):
     """Convert flat YouTube search metadata into a separately labelled track."""
     if not isinstance(entry, dict):
@@ -619,7 +642,7 @@ def youtube_track_from_entry(entry):
     if entry.get("availability") in ("private", "premium_only", "subscriber_only"):
         return None
     raw_title = entry.get("track") or entry.get("title") or ""
-    if not raw_title.strip():
+    if not is_music_video(raw_title, duration):
         return None
     artist = entry.get("artist")
     artists = [artist] if artist else entry.get("artists") or None
@@ -641,7 +664,7 @@ def _youtube_options():
 
 
 def _search_youtube(query, limit):
-    key = f"ytsearch2:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
+    key = f"ytsearch3:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
     cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is not None:
         return [track for track in cached if is_downloadable(track)][:limit]
