@@ -26,15 +26,17 @@ from telebot import types
 # Import the actual search/downloader functions without starting the bot or its GPU UI.
 source = ast.parse(Path('app.py').read_text())
 FUNCTIONS = {
-    'soundcloud_ytdlp_options', 'is_soundcloud_url', 'ytdlp_options_for_url', 'sc_get',
+    'soundcloud_ytdlp_options', 'is_soundcloud_url', 'is_youtube_url', 'youtube_proxy',
+    'youtube_egress_scope', '_with_youtube_proxy', 'ytdlp_options_for_url', 'sc_get',
     'format_duration', 'split_artist_title', '_is_usable', '_is_opus', 'pick_transcoding',
     'track_from_api', 'ProtectedTrackError', 'soundcloud_cookie_scope', 'youtube_cookie_scope',
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
     'youtube_track_from_entry', '_youtube_options', '_search_youtube', '_merge_search_results',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
-    '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
-    'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_audio_cobalt',
+    '_download_audio_ytdlp_once', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
+    'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_media_ytdlp_once',
+    '_audio_cobalt', 'download_media_audio', '_media_audio_ytdlp_once',
     '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message',
 }
 module = ast.Module(body=[node for node in source.body
@@ -86,6 +88,8 @@ class MusicTests(unittest.TestCase):
             'http': self.http, 'sc_guest_http': self.guest_http, 'yt_dlp': yt_dlp,
             'log': logging.getLogger('test'), 'cache_get': cache_get, 'cache_set': cache_set,
             'SOUNDCLOUD_COOKIE': '', 'SC_COOKIES': {}, 'YTDLP_COOKIE_FILE': '', 'COBALT_API_URL': '',
+            'YOUTUBE_PROXY': '', 'WARP_MANAGER': SimpleNamespace(proxy_url=lambda: None),
+            '_YTDLP_PROXY_LOGGER': SimpleNamespace(debug=Mock(), warning=Mock(), error=Mock()),
             'SEARCH_LIMIT': 30, 'SEARCH_CACHE_TTL': 1800, 'SEARCH_WAIT_SECONDS': 1,
             'SC_SEARCH_PAGES': 3, 'UNAVAILABLE_TTL': 3600, 'MAX_TRACK_SECONDS': 1200,
             'MAX_UPLOAD_BYTES': 49 * 1024 * 1024, 'SC_API': 'https://api-v2.soundcloud.com',
@@ -427,6 +431,14 @@ class MusicTests(unittest.TestCase):
         e['_audio_cobalt'].side_effect = RuntimeError('also unavailable')
         with self.assertRaises(e['ProtectedTrackError']):
             e['download_audio'](track)
+        region = yt_dlp.utils.DownloadError('not available in your country')
+        e['download_audio_ytdlp'].side_effect = region
+        with self.assertRaises(yt_dlp.utils.DownloadError) as caught:
+            e['download_audio'](track)
+        self.assertIs(caught.exception, region)  # unknown cobalt failure must not hide the track
+        e['_audio_cobalt'].side_effect = e['MediaError']('err_region')
+        with self.assertRaises(e['ProtectedTrackError']):
+            e['download_audio'](track)
 
     def test_cobalt_audio_supports_redirect_and_picker_without_changing_media_behavior(self):
         e = self.env
@@ -434,8 +446,11 @@ class MusicTests(unittest.TestCase):
         e['fetch_limited'] = Mock(return_value=(b'mp3', 'audio/mpeg'))
         self.assertEqual(e['_audio_cobalt']('https://youtube.com/watch?v=abcdefghijk'), b'mp3')
         self.assertEqual(e['cobalt_request'].call_args.kwargs['downloadMode'], 'audio')
+        self.assertEqual(e['cobalt_request'].call_args.kwargs['audioBitrate'], '256')
+        self.assertTrue(e['cobalt_request'].call_args.kwargs['alwaysProxy'])
         e['cobalt_request'].return_value = {'status': 'picker', 'audio': 'https://cdn.test/slide-audio'}
         self.assertEqual(e['_audio_cobalt']('https://video.test/post'), b'mp3')
+        self.assertNotIn('alwaysProxy', e['cobalt_request'].call_args.kwargs)
         self.assertEqual(e['fetch_limited'].call_args.args[0], 'https://cdn.test/slide-audio')
         e['cobalt_request'].return_value = {'status': 'picker'}
         with self.assertRaises(e['MediaError']):
@@ -492,6 +507,170 @@ class MusicTests(unittest.TestCase):
         self.assertIn('format_id!*="preview"', seen['format'])
         self.assertIn('soundcloud-secret', seen['cookie_contents'])
         self.assertFalse(Path(seen['cookiefile']).exists())
+
+    def test_youtube_proxy_is_scoped_and_does_not_leak_credentials_into_cache(self):
+        e = self.env
+        e['YOUTUBE_PROXY'] = 'socks5h://user:secret@127.0.0.1:1080'
+        track = e['youtube_track_from_entry'](youtube_entry())
+        e['mark_protected'](track)
+        key = e['unavailable_key'](track)
+        self.assertNotIn('secret', key)
+        self.assertFalse(e['is_downloadable'](track))
+        e['YOUTUBE_PROXY'] = ''
+        self.assertTrue(e['is_downloadable'](track))
+        self.assertTrue(e['is_youtube_url']('https://music.youtube.com/watch?v=abcdefghijk'))
+        self.assertTrue(e['is_youtube_url']('https://youtu.be/abcdefghijk'))
+        self.assertFalse(e['is_youtube_url']('https://youtube.com.attacker.test/'))
+        self.assertFalse(e['is_youtube_url']('https://youtube.com@attacker.test/'))
+        e['WARP_MANAGER'] = SimpleNamespace(proxy_url=Mock(return_value='socks5h://127.0.0.1:1080'))
+        attempt = Mock(return_value='ok')
+        self.assertEqual(e['_with_youtube_proxy']('https://soundcloud.com/a/b', attempt), 'ok')
+        attempt.assert_called_once_with(None)
+        e['WARP_MANAGER'].proxy_url.assert_not_called()
+
+    def test_youtube_search_retries_direct_when_proxy_fails(self):
+        e = self.env
+        e['YOUTUBE_PROXY'] = 'socks5h://127.0.0.1:1080'
+        seen = []
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                seen.append(options.copy())
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, query, download=False):
+                if self.options.get('proxy'):
+                    raise yt_dlp.utils.DownloadError('Proxy error')
+                return {'entries': [youtube_entry()]}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        tracks = e['_search_youtube']('artist song', 5)
+        self.assertEqual(tracks[0]['id'], 'yt_abcdefghijk')
+        self.assertEqual([opts['proxy'] for opts in seen], ['socks5h://127.0.0.1:1080', ''])
+        self.assertEqual(seen[0]['socket_timeout'], 4)
+        self.assertIs(seen[0]['logger'], e['_YTDLP_PROXY_LOGGER'])
+        self.assertNotIn('logger', seen[1])
+        self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
+        self.assertEqual(len(seen), 2)  # cached on the same route
+        e['YOUTUBE_PROXY'] = ''
+        e['_search_youtube']('artist song', 5)
+        self.assertNotIn('proxy', seen[-1])  # changing routes invalidates the search cache
+
+    def test_youtube_download_fallback_starts_fresh_and_prefers_native_hls(self):
+        e = self.env
+        e['YOUTUBE_PROXY'] = 'socks5h://127.0.0.1:1080'
+        seen = []
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                seen.append(options.copy())
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                path = Path(self.options['outtmpl'].replace('%(ext)s', 'm4a'))
+                if self.options.get('proxy'):
+                    path.write_bytes(b'partial from proxy')
+                    raise yt_dlp.utils.DownloadError('HTTP Error 403')
+                self_test.assertFalse(Path(seen[0]['outtmpl'].replace('%(ext)s', 'm4a')).exists())
+                path.write_bytes(b'complete direct audio')
+                return {'id': 'abcdefghijk'}
+        self_test = self
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        result = e['download_audio_ytdlp']('https://youtu.be/abcdefghijk', source='youtube')
+        self.assertEqual(result, (b'complete direct audio', 'm4a'))
+        self.assertEqual([opt['proxy'] for opt in seen], ['socks5h://127.0.0.1:1080', ''])
+        self.assertTrue(seen[0]['hls_prefer_native'])
+        self.assertNotEqual(Path(seen[0]['outtmpl']).parent, Path(seen[1]['outtmpl']).parent)
+
+    def test_youtube_link_audio_and_video_use_proxy_but_soundcloud_does_not(self):
+        e = self.env
+        e['YOUTUBE_PROXY'] = 'socks5h://127.0.0.1:1080'
+        e['_pinterest_photo'] = Mock(return_value=None)
+        seen = []
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                seen.append(options.copy())
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                path = self.options['outtmpl'].replace('%(autonumber)03d', '001').replace('%(ext)s', 'mp3')
+                Path(path).write_bytes(b'song')
+                return {'title': 'Song'}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        self.assertEqual(e['download_media_audio']('https://youtu.be/abcdefghijk'), b'song')
+        self.assertEqual(e['_media_ytdlp']('https://www.youtube.com/watch?v=abcdefghijk')['items'][0]['data'], b'song')
+        self.assertEqual([opts['proxy'] for opts in seen], [e['YOUTUBE_PROXY'], e['YOUTUBE_PROXY']])
+        self.assertTrue(all(opts['hls_prefer_native'] for opts in seen))
+        e['download_audio_ytdlp']('https://soundcloud.com/a/b')
+        self.assertNotIn('proxy', seen[-1])
+
+    def test_youtube_link_fallback_retries_missing_files_but_not_large_files(self):
+        e = self.env
+        e['YOUTUBE_PROXY'] = 'socks5h://127.0.0.1:1080'
+        e['_pinterest_photo'] = Mock(return_value=None)
+        seen = []
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                seen.append(options.copy())
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                path = self.options['outtmpl'].replace('%(autonumber)03d', '001').replace('%(ext)s', 'mp3')
+                if self.options.get('proxy'):
+                    Path(path + '.ytdl').write_bytes(b'incomplete sidecar')
+                    return {}
+                Path(path).write_bytes(b'complete')
+                return {'title': 'Song'}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        url = 'https://youtu.be/abcdefghijk'
+        self.assertEqual(e['download_media_audio'](url), b'complete')
+        self.assertEqual([o['proxy'] for o in seen], [e['YOUTUBE_PROXY'], ''])
+        seen.clear()
+        self.assertEqual(e['_media_ytdlp'](url)['items'][0]['data'], b'complete')
+        self.assertEqual([o['proxy'] for o in seen], [e['YOUTUBE_PROXY'], ''])
+        def too_large(self, url, download=True):
+            return {'filesize': e['MAX_UPLOAD_BYTES'] + 1}
+        FakeYoutubeDL.extract_info = too_large
+        seen.clear()
+        with self.assertRaises(e['TooBigError']):
+            e['download_media_audio'](url)
+        self.assertEqual(len(seen), 1)
+
+    def test_youtube_proxy_fallback_does_not_hide_transient_errors_or_retry_drm(self):
+        e = self.env
+        e['YOUTUBE_PROXY'] = 'socks5h://127.0.0.1:1080'
+        url = 'https://youtu.be/abcdefghijk'
+        error = yt_dlp.utils.DownloadError('proxy connection failed with secret credentials')
+        attempt = Mock(side_effect=[error, yt_dlp.utils.DownloadError('not available in your country')])
+        with self.assertRaises(RuntimeError) as caught:
+            e['_with_youtube_proxy'](url, attempt)
+        self.assertNotIn('secret', str(caught.exception))
+        self.assertIsNone(e['_availability_reason'](caught.exception))
+        self.assertTrue(caught.exception.__suppress_context__)
+        unexpected = Mock(side_effect=[error, ValueError('unexpected direct error')])
+        with self.assertRaises(ValueError) as caught:
+            e['_with_youtube_proxy'](url, unexpected)
+        self.assertIsNone(caught.exception.__context__)
+        drm = Mock(side_effect=yt_dlp.utils.DownloadError('DRM protected'))
+        with self.assertRaises(yt_dlp.utils.DownloadError):
+            e['_with_youtube_proxy'](url, drm)
+        drm.assert_called_once()
+        missing = Mock(side_effect=[e['MediaError']('err_download'), 'direct'])
+        self.assertEqual(e['_with_youtube_proxy'](url, missing), 'direct')
+        self.assertEqual(missing.call_count, 2)
+        too_big = Mock(side_effect=e['TooBigError']())
+        with self.assertRaises(e['TooBigError']):
+            e['_with_youtube_proxy'](url, too_big)
+        too_big.assert_called_once()
 
     def test_drm_and_region_link_errors_are_clear(self):
         e = self.env

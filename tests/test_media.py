@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 # Load only the downloader functions; importing app starts the bot/UI and needs GPU dependencies.
 tree = ast.parse(Path('app.py').read_text())
-names = {'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_fetch_picker_entry', '_media_cobalt', '_pinterest_photo'}
+names = {'MediaError', 'TooBigError', 'is_youtube_url', '_ext', 'media_kind', 'media_item', '_fetch_picker_entry', '_media_cobalt', '_pinterest_photo'}
 module = ast.Module(body=[n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names], type_ignores=[])
 env = {'re': re, 'urlparse': urlparse, 'log': logging.getLogger('test'),
        'VIDEO_EXT': {'mp4', 'webm'}, 'PHOTO_EXT': {'jpg', 'jpeg', 'png', 'webp'},
@@ -27,6 +27,14 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(result['items'][0]['kind'], 'photo')
         self.assertEqual(result['items'][0]['name'], 'download.jpg')
         self.assertEqual(env['media_kind']('video.mp4', 'image/jpeg'), 'photo')
+
+    def test_youtube_cobalt_requests_a_same_egress_tunnel(self):
+        env['cobalt_request'] = Mock(return_value={'status': 'tunnel', 'url': 'https://cobalt.test/tunnel'})
+        env['fetch_limited'] = Mock(return_value=(b'video', 'video/mp4'))
+        env['_media_cobalt']('https://youtube.com/watch?v=abcdefghijk')
+        self.assertTrue(env['cobalt_request'].call_args.kwargs['alwaysProxy'])
+        env['_media_cobalt']('https://example.test/video')
+        self.assertNotIn('alwaysProxy', env['cobalt_request'].call_args.kwargs)
 
     def test_carousel_order_and_partial_failure(self):
         env['cobalt_request'] = lambda *a, **k: {'status': 'picker', 'picker': [

@@ -50,6 +50,9 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `SOUNDCLOUD_COOKIE` | no | SoundCloud browser Cookie header, including `oauth_token`; stored as a Secret. Without it, SoundCloud works as a guest. |
 | `YTDLP_COOKIE_FILE` | no | Path outside the repo to a private Netscape-format cookies file for yt-dlp, including YouTube cookies if needed. Never commit cookies. |
 | `YOUTUBE_SEARCH_ENABLED` | no | Set to `0` to disable YouTube results in music search (enabled by default). |
+| `WARP_ENABLED` | no | Experimental, opt-in WARP over TCP/443 for YouTube. Set `1` **only if you accept Cloudflare's WARP terms**; see below. |
+| `WARP_STATE_DIR` | no | Private directory outside the repository for the generated WARP identity and pinned client. Defaults to `~/.cache/musics-warp`. |
+| `YOUTUBE_PROXY` | no | Trusted HTTP(S) or SOCKS5 proxy used only for YouTube yt-dlp requests; takes precedence over `WARP_ENABLED`. Store credential-bearing URLs as Secrets. |
 
 ### SoundCloud login (optional)
 
@@ -83,8 +86,60 @@ or unlock every song. Real DRM-protected streams cannot be decrypted by yt-dlp o
 this bot; a separate available upload is needed. YouTube may also require a valid cookie,
 block datacenter IPs, or restrict some videos. The general `YTDLP_COOKIE_FILE` is copied
 into a temporary private file for each operation, so yt-dlp does not overwrite the
-configured secret. You may configure a trusted proxy using the standard `HTTPS_PROXY`
-environment variable if permitted by the provider, but this is not a DRM bypass.
+configured secret. Neither a proxy nor WARP is a DRM bypass.
+
+### Experimental YouTube egress: Cloudflare WARP over TCP
+
+YouTube may block the Space's datacenter IP. As an **optional experiment**, set
+`WARP_ENABLED=1` in the bot Space's Variables and restart it. Do this only after
+reviewing and accepting [Cloudflare's WARP terms](https://www.cloudflare.com/application/terms/):
+the bot registers a free WARP device on your behalf. Check that the current terms permit
+your intended use, including any shared or multi-user bot use; this project does not
+establish that permission. You do not need to supply a YouTube, Cloudflare, or third-party
+API key, and no separate Worker or VPS is required.
+
+The bot downloads the pinned [usque 4.2.1](https://github.com/Diniboy1123/usque/releases/tag/v4.2.1)
+release and checks its hard-coded SHA-256 before running it. Usque is an **unofficial**
+open-source WARP client. Its userspace SOCKS5 mode requires neither root nor `/dev/net/tun`.
+The bot uses `socks --http2` (MASQUE over TCP 443), not the UDP-only WireGuard or L4 modes;
+HF documents outbound ports 80, 443 and 8080, but reachability must still be tested in the
+actual Space. The SOCKS listener is bound to `127.0.0.1` and is used only for YouTube yt-dlp
+searches and downloads. Telegram, SoundCloud, cobalt and other services are not rerouted.
+The device registration creates private credentials automatically under `WARP_STATE_DIR`;
+keep that directory private and **never commit or share it**. Space storage may be ephemeral,
+so a fresh container may need to register again. The release checksum protects against
+accidental changes, but it is not an independent signature of the third-party client.
+
+Startup is asynchronous. The local proxy is used only after a request through it to
+Cloudflare reports `warp=on` or `warp=plus`. If registration, the process, or that probe
+fails, the bot continues without WARP and periodically tries again. If a YouTube extraction
+or download fails through WARP, it is retried directly in a fresh temporary directory;
+a configured cobalt instance is still a separate fallback. yt-dlp is configured to use the
+same proxy for extraction and transfer and to prefer its native HLS downloader, since YouTube
+media URLs can be IP-bound. Some formats require external downloaders that may not support
+SOCKS, and an identical exit IP is not guaranteed. The WARP health check proves connectivity
+to Cloudflare, **not** that YouTube accepts the
+exit IP, and WARP does not guarantee a US exit or unrestricted access.
+
+**How to validate on HF:**
+
+1. After restarting, check Space logs for `Optional WARP proxy is connected`; if they show
+   `WARP unavailable`, the bot is using its normal path instead. Do not post the identity file.
+2. Search for several songs and actually download a few public YouTube tracks, including a
+   longer one. Compare success and elapsed time with `WARP_ENABLED=0`; search results alone
+   do not prove download works. Check logs for `YouTube proxy attempt unavailable` to see
+   whether the direct fallback was needed. This must be measured on your own Space; WARP,
+   YouTube access and speed are not guaranteed.
+3. To disable it, set `WARP_ENABLED=0` and restart. To use a different **trusted** proxy,
+   set `YOUTUBE_PROXY` instead, for example `socks5h://127.0.0.1:1080` when an actual SOCKS
+   service is already running inside the Space. Never use a random public proxy with cookies.
+
+A Cloudflare Worker URL by itself is not a standard HTTP CONNECT/SOCKS proxy for yt-dlp.
+A Worker plus a WebSocket-to-SOCKS adapter is possible, but Cloudflare egress can still be
+blocked or vary between connections, breaking IP-bound media URLs. For a more controlled
+fallback, an existing cobalt instance can instead run on a separate trusted machine with a
+working YouTube connection; protect that service from abuse and set `COBALT_API_URL`.
+Running cobalt in another HF Space does not necessarily change its network reputation.
 
 ### Link downloads (cobalt)
 

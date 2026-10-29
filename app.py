@@ -46,6 +46,7 @@ from shazamio import Shazam
 from telebot import apihelper, types
 
 from i18n import LANGS, set_lang, t, tracks_count
+from youtube_egress import WarpManager
 
 try:
     import torch
@@ -91,6 +92,21 @@ COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
 YTDLP_COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "").strip()
 SOUNDCLOUD_COOKIE = os.getenv("SOUNDCLOUD_COOKIE", "").strip()
 YOUTUBE_SEARCH_ENABLED = os.getenv("YOUTUBE_SEARCH_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+YOUTUBE_PROXY = os.getenv("YOUTUBE_PROXY", "").strip()
+if YOUTUBE_PROXY:
+    try:
+        parsed_proxy = urlparse(YOUTUBE_PROXY)
+        if (parsed_proxy.scheme not in ("http", "https", "socks5", "socks5h") or
+                not parsed_proxy.hostname or not parsed_proxy.port or parsed_proxy.path not in ("", "/") or
+                parsed_proxy.query or parsed_proxy.fragment):
+            raise ValueError("Invalid proxy")
+    except ValueError:
+        log.warning("Invalid YOUTUBE_PROXY; ignoring it")
+        YOUTUBE_PROXY = ""
+# Opting in explicitly accepts Cloudflare's WARP terms; see README.
+WARP_ENABLED = os.getenv("WARP_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+WARP_MANAGER = WarpManager(enabled=WARP_ENABLED and not YOUTUBE_PROXY,
+                           state_dir=os.getenv("WARP_STATE_DIR", "").strip() or None)
 if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
     COBALT_API_URL += "/"
 
@@ -209,6 +225,70 @@ def is_soundcloud_url(url):
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     return parsed.scheme in ("http", "https") and (host == "soundcloud.com" or host.endswith(".soundcloud.com"))
+
+
+def is_youtube_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    domains = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+    return parsed.scheme in ("http", "https") and any(host == d or host.endswith("." + d) for d in domains)
+
+
+def youtube_proxy():
+    """Use an explicitly configured proxy, or a verified loopback WARP proxy."""
+    return YOUTUBE_PROXY or WARP_MANAGER.proxy_url()
+
+
+def youtube_egress_scope():
+    # Do not write a proxy address or its credentials into the persistent cache.
+    proxy = youtube_proxy()
+    return "proxy-" + hashlib.sha256(proxy.encode()).hexdigest()[:16] if proxy else "direct"
+
+
+class _QuietYtDlpLogger:
+    # yt-dlp may include proxy URLs in diagnostics. Do not emit them to Space logs.
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        pass
+
+    def error(self, message):
+        pass
+
+
+_YTDLP_PROXY_LOGGER = _QuietYtDlpLogger()
+
+
+def _with_youtube_proxy(url, attempt):
+    """Try one route for extraction and transfer; retry direct on failure."""
+    proxy = youtube_proxy() if is_youtube_url(url) else None
+    if not proxy:
+        return attempt(None)
+    try:
+        return attempt(proxy)
+    except Exception as error:
+        # A real DRM stream cannot be decrypted by either route; do not retry
+        # known size limits or other specific media errors, only missing files.
+        if isinstance(error, MediaError) and error.key not in ("err_download", "err_audio"):
+            raise
+        if _availability_reason(error) == "drm":
+            raise yt_dlp.utils.DownloadError("DRM protected") from None
+        if "larger than 50 MB" in str(error):
+            raise RuntimeError("File is larger than 50 MB") from None
+        proxy_reason = _availability_reason(error)
+        log.info("YouTube proxy attempt unavailable (%s); trying direct", type(error).__name__)
+    # Run outside the except block so a direct error's traceback never includes
+    # a proxy exception, which could contain a credential-bearing proxy URL.
+    try:
+        # Empty proxy overrides ambient proxy variables for this retry only.
+        return attempt("")
+    except Exception as direct_error:
+        # Don't mark the video unavailable when only one route reported an
+        # availability restriction and the other failed for a network reason.
+        if not proxy_reason and _availability_reason(direct_error):
+            raise RuntimeError("YouTube proxy attempt failed") from None
+        raise
 
 
 @contextmanager
@@ -392,7 +472,7 @@ def youtube_cookie_scope():
 
 def unavailable_key(track):
     source = track.get("source", "soundcloud")
-    scope = (youtube_cookie_scope() if source == "youtube" else
+    scope = (f"{youtube_cookie_scope()}:{youtube_egress_scope()}" if source == "youtube" else
              "guest" if track.get("auth_mode") == "guest" else soundcloud_cookie_scope())
     url_hash = hashlib.sha256((track.get("url") or "").encode()).hexdigest()[:24]
     return f"unavailable7:{source}:{scope}:{url_hash}"
@@ -561,15 +641,24 @@ def _youtube_options():
 
 
 def _search_youtube(query, limit):
-    key = f"ytsearch1:{youtube_cookie_scope()}:{limit}:{query.lower()}"
+    key = f"ytsearch2:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
     cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is not None:
         return [track for track in cached if is_downloadable(track)][:limit]
-    opts = {**_youtube_options(), "extract_flat": "in_playlist", "playlistend": min(50, limit * 2)}
-    with ytdlp_options_for_url("https://www.youtube.com/", opts) as options:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(f"ytsearch{min(50, limit * 2)}:{query}", download=False) or {}
-            entries = list(info.get("entries") or [])
+    url = "https://www.youtube.com/"
+
+    def search_once(proxy):
+        opts = {**_youtube_options(), "extract_flat": "in_playlist", "playlistend": min(50, limit * 2)}
+        if proxy is not None:
+            opts.update({"proxy": proxy, "socket_timeout": 4, "retries": 0, "extractor_retries": 0})
+            if proxy:
+                opts["logger"] = _YTDLP_PROXY_LOGGER
+        with ytdlp_options_for_url(url, opts) as options:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(f"ytsearch{min(50, limit * 2)}:{query}", download=False) or {}
+                return list(info.get("entries") or [])
+
+    entries = _with_youtube_proxy(url, search_once)
     tracks, seen = [], set()
     for entry in entries:
         track = youtube_track_from_entry(entry)
@@ -726,6 +815,12 @@ def download_audio_direct(track):
 
 
 def download_audio_ytdlp(url, source="soundcloud", original_only=False, guest=False):
+    return _with_youtube_proxy(
+        url, lambda proxy: _download_audio_ytdlp_once(url, source, original_only, guest, proxy))
+
+
+def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
+    # Every retry gets a fresh directory: partial signed media is never reused on another IP.
     with ram_tempdir() as d:
         if original_only:
             audio_format = "download"
@@ -743,12 +838,20 @@ def download_audio_ytdlp(url, source="soundcloud", original_only=False, guest=Fa
             "socket_timeout": 20, "retries": 1, "js_runtimes": {"node": {}},
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_TRACK_SECONDS}"),
         }
+        if proxy is not None:
+            opts["proxy"] = proxy
+            if proxy:
+                # ffmpeg cannot use SOCKS directly; prefer yt-dlp's native HLS downloader.
+                opts.update({"socket_timeout": 12, "hls_prefer_native": True, "logger": _YTDLP_PROXY_LOGGER})
         with ytdlp_options_for_url(url, opts, guest=guest) as cookie_opts:
             with yt_dlp.YoutubeDL(cookie_opts) as ydl:
-                ydl.extract_info(url, download=True)
+                info = ydl.extract_info(url, download=True) or {}
         files = sorted(f for f in glob.glob(os.path.join(d, "audio.*"))
                        if not f.endswith((".part", ".ytdl", ".json", ".temp")))
         if not files:
+            size = info.get("filesize") or info.get("filesize_approx") or 0
+            if size > MAX_UPLOAD_BYTES:
+                raise RuntimeError("File is larger than 50 MB")
             raise RuntimeError("Download failed")
         path = files[0]
         if os.path.getsize(path) > MAX_UPLOAD_BYTES:
@@ -762,6 +865,10 @@ def download_audio_ytdlp(url, source="soundcloud", original_only=False, guest=Fa
 
 
 def _availability_reason(error):
+    if getattr(error, "key", None) == "err_drm":
+        return "drm"
+    if getattr(error, "key", None) == "err_region":
+        return "region"
     text = str(error).lower()
     if "drm" in text and ("protect" in text or "encrypt" in text):
         return "drm"
@@ -793,12 +900,15 @@ def download_audio(track):
         return download_audio_ytdlp(track["url"], source=source, original_only=original_only,
                                     guest=track.get("auth_mode") == "guest")
     except (yt_dlp.utils.DownloadError, RuntimeError) as e:
+        fallback_inconclusive = False
         if source == "youtube" and COBALT_API_URL:
             try:
                 return _audio_cobalt(track["url"]), "mp3"
             except Exception as fallback_error:
                 log.info("cobalt audio fallback unavailable (%s)", type(fallback_error).__name__)
-        if isinstance(e, yt_dlp.utils.DownloadError) and _availability_reason(e):
+                fallback_inconclusive = not _availability_reason(fallback_error)
+        reason = _availability_reason(e)
+        if isinstance(e, yt_dlp.utils.DownloadError) and reason and (reason == "drm" or not fallback_inconclusive):
             raise ProtectedTrackError(str(e)) from e
         raise
 
@@ -1079,7 +1189,8 @@ def _fetch_picker_entry(index, entry):
 
 def _media_cobalt(url):
     for quality in ("720", "480", "360"):
-        data = cobalt_request(url, videoQuality=quality)
+        # Keep YouTube extraction and media transfer on the cobalt server's IP.
+        data = cobalt_request(url, videoQuality=quality, **({"alwaysProxy": True} if is_youtube_url(url) else {}))
         status = data.get("status")
         if status in ("tunnel", "redirect"):
             name = data.get("filename") or "download"
@@ -1156,6 +1267,10 @@ def _pinterest_photo(url, opts):
 
 
 def _media_ytdlp(url):
+    return _with_youtube_proxy(url, lambda proxy: _media_ytdlp_once(url, proxy))
+
+
+def _media_ytdlp_once(url, proxy):
     with ram_tempdir() as d:
         opts = {
             "quiet": True, "no_warnings": True, "noprogress": True,
@@ -1171,6 +1286,11 @@ def _media_ytdlp(url):
             "retries": 2,
             "js_runtimes": {"node": {}},
         }
+        if proxy is not None:
+            opts["proxy"] = proxy
+            if proxy:
+                opts.update({"socket_timeout": 12, "retries": 1, "hls_prefer_native": True,
+                             "logger": _YTDLP_PROXY_LOGGER})
         if is_soundcloud_url(url):
             opts["format"] = 'bestaudio[format_id!*="preview"]'
         with ytdlp_options_for_url(url, opts) as cookie_opts:
@@ -1236,8 +1356,10 @@ def to_mp3(data):
 
 
 def _audio_cobalt(url):
-    data = cobalt_request(url, downloadMode="audio", audioFormat="mp3", audioBitrate="192",
-                          tiktokFullAudio=True)
+    # Cobalt accepts 256 or 128 kbps, but not 192; proxy YouTube media on the
+    # same host that obtained the signed stream URL.
+    data = cobalt_request(url, downloadMode="audio", audioFormat="mp3", audioBitrate="256",
+                          tiktokFullAudio=True, **({"alwaysProxy": True} if is_youtube_url(url) else {}))
     if data.get("status") in ("tunnel", "redirect"):
         return fetch_limited(data["url"])[0]
     if data.get("status") == "picker" and data.get("audio"):
@@ -1252,6 +1374,15 @@ def download_media_audio(url):
             return _audio_cobalt(url)
         except Exception as e:
             log.warning("cobalt audio failed for %s: %s", url, e)
+    try:
+        return _with_youtube_proxy(url, lambda proxy: _media_audio_ytdlp_once(url, proxy))
+    except MediaError:
+        raise
+    except Exception as e:
+        raise _ytdlp_error(e) or MediaError("err_audio") from e
+
+
+def _media_audio_ytdlp_once(url, proxy):
     with ram_tempdir() as d:
         opts = {
             "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
@@ -1259,17 +1390,25 @@ def download_media_audio(url):
             "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
             "js_runtimes": {"node": {}},
         }
+        if proxy is not None:
+            opts["proxy"] = proxy
+            if proxy:
+                opts.update({"socket_timeout": 12, "retries": 1, "hls_prefer_native": True,
+                             "logger": _YTDLP_PROXY_LOGGER})
         if is_soundcloud_url(url):
             opts["format"] = 'bestaudio[format_id!*="preview"]'
-        try:
-            with ytdlp_options_for_url(url, opts) as cookie_opts:
-                with yt_dlp.YoutubeDL(cookie_opts) as ydl:
-                    ydl.extract_info(url, download=True)
-        except Exception as e:
-            raise _ytdlp_error(e) or MediaError("err_audio") from e
-        files = [f for f in glob.glob(os.path.join(d, "audio.*")) if not f.endswith(".part")]
+        with ytdlp_options_for_url(url, opts) as cookie_opts:
+            with yt_dlp.YoutubeDL(cookie_opts) as ydl:
+                info = ydl.extract_info(url, download=True) or {}
+        files = sorted(f for f in glob.glob(os.path.join(d, "audio.*"))
+                       if not f.endswith((".part", ".ytdl", ".json", ".temp")))
         if not files:
+            size = info.get("filesize") or info.get("filesize_approx") or 0
+            if size > MAX_UPLOAD_BYTES:
+                raise TooBigError()
             raise MediaError("err_audio")
+        if os.path.getsize(files[0]) > MAX_UPLOAD_BYTES:
+            raise TooBigError()
         with open(files[0], "rb") as f:
             data = f.read()
     return data if files[0].endswith(".mp3") else to_mp3(data)
@@ -2349,6 +2488,7 @@ with gr.Blocks(title="In deployment") as demo:
 
 
 if __name__ == "__main__":
+    WARP_MANAGER.start()  # optional, asynchronous, and limited to YouTube yt-dlp requests
     SIDE_POOL.submit(sc_client_id)  # warm up so the first search is fast
     if bot:
         bot_status = "⏳ Connecting to Telegram…"
