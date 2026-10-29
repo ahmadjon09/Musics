@@ -14,7 +14,7 @@ pinned: false
 
 Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 
-- 🔎 Fast music search with a clean, paged track list
+- 🔎 Paged music search across SoundCloud and YouTube (up to 30 results), with YouTube versions labelled
 - 🎙 Song recognition from voice messages, audio and video notes — with a cover-art card
   (album, year, genre), reactions and a message effect
 - 📥 **Downloads from links** — TikTok, Instagram, YouTube, X, Facebook, Pinterest, Reddit, VK…
@@ -30,7 +30,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 - 🎵 Buttons under every track: **Lyrics** (expandable quote), **Similar**, **Share**
 - ⚡ Tracks are downloaded in parallel into RAM, tagged in memory (title, artist, album art)
   and sent straight to Telegram; repeat requests are instant (cached `file_id`)
-- 🛡 DRM-protected / preview-only tracks are hidden automatically
+- 🛡 SoundCloud results use full, unencrypted streams or originals; previews and known DRM-only tracks are skipped
 - 🟢 ZeroGPU: `@spaces.GPU` audio pre-processing in the Gradio "Identify" tab
   (the bot uses the CPU version by default, set `BOT_USE_GPU=1` to change)
 
@@ -40,7 +40,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 
 **Settings → Variables and secrets:**
 
-| Secret | Required | Description |
+| Variable / secret | Required | Description |
 |---|---|---|
 | `BOT_TOKEN` | yes | Telegram bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_API_URL` | yes on HF | Proxy for the Telegram Bot API, e.g. `https://tg-proxy.<name>.workers.dev` |
@@ -48,7 +48,8 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `COBALT_API_URL` | no | Your own cobalt instance for link downloads, e.g. `https://<user>-cobalt.hf.space/`. Without it the bot uses yt-dlp (fewer sites, no carousels). |
 | `COBALT_API_KEY` | no | API key of that instance (sent as `Authorization: Api-Key …`) |
 | `SOUNDCLOUD_COOKIE` | no | SoundCloud browser Cookie header, including `oauth_token`; stored as a Secret. Without it, SoundCloud works as a guest. |
-| `YTDLP_COOKIE_FILE` | no | Path to a private Netscape-format cookies file for yt-dlp, where permitted by the site. Do not commit cookies to the repository. |
+| `YTDLP_COOKIE_FILE` | no | Path outside the repo to a private Netscape-format cookies file for yt-dlp, including YouTube cookies if needed. Never commit cookies. |
+| `YOUTUBE_SEARCH_ENABLED` | no | Set to `0` to disable YouTube results in music search (enabled by default). |
 
 ### SoundCloud login (optional)
 
@@ -57,10 +58,33 @@ with a browser Cookie header from a signed-in SoundCloud session, for example
 `oauth_token=YOUR_TOKEN; other_cookie=value`. Do not commit it or share it in chat.
 Restart the Space after changing it. The account is shared by all bot users, so use a
 dedicated account; anyone using the bot may benefit from its access. yt-dlp receives a
-short-lived, private cookie file, deleted after each SoundCloud operation. If the secret
-is absent, the bot uses guest access; an expired or rejected OAuth token is retried as a
-guest. Cookies do not guarantee access to private, region-blocked, preview-only or
-DRM-protected tracks and may expire.
+short-lived, private cookie file, deleted after each operation. If the secret is absent,
+the bot uses guest access; an expired or rejected OAuth token is retried as a guest.
+When signed-in search returns too few playable tracks, guest search is also tried, and
+those guest results are played without the account's cookies. SoundCloud's OAuth cookie
+is never passed to YouTube.
+
+### Music availability and regions
+
+SoundCloud search looks through up to three pages for full, unencrypted streams and
+available originals, including Opus. It does not send previews as complete songs.
+YouTube search runs in parallel; its results are labelled **YouTube** and may be a
+different upload or version, so the user chooses which to play. Regular search shows
+up to 30 results; inline search shows up to 20. Search still works if
+one provider fails, although an individual YouTube result is checked only when selected.
+If yt-dlp cannot fetch a YouTube result, the configured cobalt instance is also tried.
+Unavailable-result markers expire after one hour instead of hiding tracks permanently;
+changing the configured cookie also creates a new availability cache scope. Search results
+are cached for up to 30 minutes, so they may take a little longer to refresh.
+
+A service decides availability using the server's actual outgoing IP and sometimes the
+account's region or subscription. A US server or a cookie does not guarantee US access
+or unlock every song. Real DRM-protected streams cannot be decrypted by yt-dlp or by
+this bot; a separate available upload is needed. YouTube may also require a valid cookie,
+block datacenter IPs, or restrict some videos. The general `YTDLP_COOKIE_FILE` is copied
+into a temporary private file for each operation, so yt-dlp does not overwrite the
+configured secret. You may configure a trusted proxy using the standard `HTTPS_PROXY`
+environment variable if permitted by the provider, but this is not a DRM bypass.
 
 ### Link downloads (cobalt)
 

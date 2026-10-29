@@ -1,6 +1,6 @@
 """Musics — Telegram music bot + Gradio UI, running on Hugging Face ZeroGPU.
 
-* SoundCloud search and download (yt-dlp)
+* SoundCloud and YouTube music search and download (yt-dlp)
 * Song identification from audio / voice messages / videos (ShazamIO)
 * Video / photo / carousel downloads from links (self-hosted cobalt, yt-dlp fallback)
 * GPU audio pre-processing for identification (`@spaces.GPU`, ZeroGPU)
@@ -22,15 +22,16 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import wave
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 from PIL import Image
 
@@ -72,7 +73,11 @@ CACHE_TTL = 24 * 60 * 60  # 24 hours
 SAMPLE_RATE = 16000
 RECOGNITION_WINDOW_SECONDS = 12
 MAX_INPUT_SECONDS = 600
-SEARCH_LIMIT = 20
+SEARCH_LIMIT = 30
+SEARCH_CACHE_TTL = 30 * 60
+SEARCH_WAIT_SECONDS = 10
+SC_SEARCH_PAGES = 3
+UNAVAILABLE_TTL = 60 * 60
 TRACKS_PER_PAGE = 10
 MAX_TRACK_SECONDS = 20 * 60
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # Telegram bots can send files up to 50 MB
@@ -85,6 +90,7 @@ COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
 YTDLP_COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "").strip()
 SOUNDCLOUD_COOKIE = os.getenv("SOUNDCLOUD_COOKIE", "").strip()
+YOUTUBE_SEARCH_ENABLED = os.getenv("YOUTUBE_SEARCH_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
     COBALT_API_URL += "/"
 
@@ -199,12 +205,45 @@ def soundcloud_ytdlp_options(options):
         yield {**options, "cookiefile": path}
 
 
+def is_soundcloud_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in ("http", "https") and (host == "soundcloud.com" or host.endswith(".soundcloud.com"))
+
+
+@contextmanager
+def ytdlp_options_for_url(url, options, guest=False):
+    """Keep SoundCloud's OAuth cookie scoped to SoundCloud; use the general jar elsewhere."""
+    if guest:
+        yield options
+    elif is_soundcloud_url(url) and SC_COOKIES:
+        with soundcloud_ytdlp_options(options) as sc_opts:
+            yield sc_opts
+    elif YTDLP_COOKIE_FILE:
+        # yt-dlp saves its cookie jar on exit. Use a private copy to avoid modifying
+        # the configured secret or racing another download.
+        base = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
+        with tempfile.TemporaryDirectory(prefix="ytdlp-cookies-", dir=base) as d:
+            path = os.path.join(d, "cookies.txt")
+            try:
+                shutil.copyfile(YTDLP_COOKIE_FILE, path)
+                os.chmod(path, 0o600)
+            except OSError:
+                log.warning("YTDLP_COOKIE_FILE unavailable; continuing without cookies")
+                yield options
+            else:
+                yield {**options, "cookiefile": path}
+    else:
+        yield options
+
+
 http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=64, max_retries=2))
 sc_guest_http = requests.Session()
 sc_guest_http.headers.update(http.headers)
 sc_guest_http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=16, max_retries=2))
 SEGMENT_POOL = ThreadPoolExecutor(max_workers=24, thread_name_prefix="segment")
 SIDE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="side")
+SEARCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="search")
 
 _client_id = None
 _client_id_lock = threading.Lock()
@@ -232,16 +271,17 @@ def sc_client_id(refresh=False):
         raise RuntimeError("Could not get a SoundCloud client_id")
 
 
-def sc_get(url, **params):
+def sc_get(url, *, _guest=False, **params):
     parsed_url = urlparse(url)
     host = (parsed_url.hostname or "").lower()
-    token = SC_COOKIES.get("oauth_token") if parsed_url.scheme == "https" and host == "api-v2.soundcloud.com" else None
+    token = (SC_COOKIES.get("oauth_token") if not _guest and parsed_url.scheme == "https"
+             and host == "api-v2.soundcloud.com" else None)
     # Retry a rejected login anonymously, then refresh an expired client_id.
     for refresh in (False, True):
         params["client_id"] = sc_client_id(refresh=refresh)
         for authenticated in ((True, False) if token else (False,)):
             headers = {"Authorization": f"OAuth {token}"} if authenticated else {}
-            session = sc_guest_http if token and not authenticated else http
+            session = sc_guest_http if _guest or (token and not authenticated) else http
             r = session.get(url, params=params, headers=headers, timeout=15)
             if r.status_code not in (401, 403):
                 r.raise_for_status()
@@ -270,20 +310,28 @@ def split_artist_title(raw_title, uploader, artists=None):
 
 
 def _is_usable(t):
-    proto = t["protocol"]
-    return not (
-        t["snipped"] or proto.startswith(("ctr-", "cbc-")) or "encrypted" in proto
-        or "/encrypted-hls" in t["url"] or t["preset"].startswith(("abr", "opus"))
-        or "opus" in t["mime"]
+    """Only full, unencrypted formats that can be handled by us or yt-dlp."""
+    proto = (t.get("protocol") or "").lower()
+    url = (t.get("url") or "").lower().split("?", 1)[0]
+    preset = (t.get("preset") or "").lower()
+    return bool(url) and not (
+        t.get("snipped") or proto.startswith(("ctr-", "cbc-")) or "encrypted" in proto
+        or "/encrypted-hls" in url or "/preview/" in url
+        or re.search(r"/(?:preview|playlist)/0/30/", url) or preset.startswith("abr")
     )
 
 
+def _is_opus(t):
+    return (t.get("preset") or "").lower().startswith("opus") or "opus" in (t.get("mime") or "").lower()
+
+
 def pick_transcoding(transcodings):
-    """MP3 first (no ffmpeg needed at all), then AAC (only a fast remux)."""
+    """Prefer MP3, then AAC; let yt-dlp handle otherwise usable Opus streams."""
     def rank(t):
-        mp3 = "mpeg" in t["mime"] or t["preset"].startswith("mp3")
-        progressive = t["protocol"] == "progressive"
-        return (0 if mp3 else 1, 0 if progressive else 1, 0 if "160" in t["preset"] else 1)
+        mp3 = "mpeg" in t["mime"].lower() or t["preset"].lower().startswith("mp3")
+        progressive = t["protocol"].lower() == "progressive"
+        return (0 if mp3 else 2 if _is_opus(t) else 1,
+                0 if progressive else 1, 0 if "160" in t["preset"] else 1)
     usable = sorted((t for t in transcodings if _is_usable(t)), key=rank)
     return usable[0] if usable else None
 
@@ -306,69 +354,280 @@ def track_from_api(item):
     ]
     return {
         "id": str(item.get("id") or ""),
+        "soundcloud_id": str(item.get("id") or ""),
+        "source": "soundcloud",
         "name": " ".join((item.get("title") or "Unknown title").split()),
         "title": title,
         "artist": artist,
-        "duration": int((item.get("duration") or 0) / 1000),
+        "duration": int((item.get("full_duration") or item.get("duration") or 0) / 1000),
         "cover": re.sub(r"-[0-9a-z]+\.(jpg|png)$", r"-t500x500.\1", art) if art else None,
         "url": item.get("permalink_url"),
         "auth": item.get("track_authorization"),
+        "policy": (item.get("policy") or "").upper(),
+        "has_original": bool(item.get("downloadable") and item.get("has_downloads_left")),
         "transcodings": transcodings,
     }
 
 
 class ProtectedTrackError(Exception):
-    """Track is DRM-protected, preview-only (Go+) or blocked — it cannot be downloaded."""
+    """No accessible full, unencrypted version of this track was found."""
 
 
-def mark_protected(url):
-    cache_set("protected:" + url, True)
+def soundcloud_cookie_scope():
+    if SC_COOKIES:
+        return hashlib.sha256(SOUNDCLOUD_COOKIE.encode()).hexdigest()[:16]
+    return "jar-" + youtube_cookie_scope() if YTDLP_COOKIE_FILE else "guest"
+
+
+def youtube_cookie_scope():
+    if not YTDLP_COOKIE_FILE:
+        return "guest"
+    try:
+        stat = os.stat(YTDLP_COOKIE_FILE)
+        identity = f"{YTDLP_COOKIE_FILE}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    except OSError:
+        identity = f"{YTDLP_COOKIE_FILE}:missing"
+    return hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+
+def unavailable_key(track):
+    source = track.get("source", "soundcloud")
+    scope = (youtube_cookie_scope() if source == "youtube" else
+             "guest" if track.get("auth_mode") == "guest" else soundcloud_cookie_scope())
+    url_hash = hashlib.sha256((track.get("url") or "").encode()).hexdigest()[:24]
+    return f"unavailable7:{source}:{scope}:{url_hash}"
+
+
+def mark_protected(track):
+    cache_set(unavailable_key(track), True)
 
 
 def is_downloadable(track):
-    return bool(pick_transcoding(track.get("transcodings") or [])) and not cache_get(
-        "protected:" + track["url"], ttl=None)
+    if not track.get("url") or track.get("duration", 0) > MAX_TRACK_SECONDS:
+        return False
+    if cache_get(unavailable_key(track), ttl=UNAVAILABLE_TTL):
+        return False
+    if track.get("source") == "youtube":
+        # Flat search metadata cannot prove that a video will play; extraction checks later.
+        return True
+    if track.get("has_original"):
+        return True
+    if track.get("policy") == "SNIP":
+        return False
+    return bool(pick_transcoding(track.get("transcodings") or []))
 
 
-def _tracks_from_collection(collection):
-    tracks = [
-        track_from_api(i) for i in collection or []
-        if i.get("permalink_url") and i.get("policy") != "BLOCK"
-    ]
-    # Hide DRM-protected / preview-only tracks: the user never sees what can't be sent.
+def _tracks_from_collection(collection, guest=False):
+    tracks = [track_from_api(i) for i in collection or []
+              if isinstance(i, dict) and i.get("id") and i.get("permalink_url")]
+    if guest:
+        for track in tracks:
+            track["auth_mode"] = "guest"
+            track["id"] = "sg_" + track["soundcloud_id"]
+    # A BLOCK policy alone is not enough to reject an actually offered full stream/original.
     return [t for t in tracks if is_downloadable(t)]
 
 
-def _search_api(query, limit):
-    # Ask for more than we show, because protected tracks are filtered out.
-    data = sc_get(f"{SC_API}/search/tracks", q=query, limit=limit * 2, offset=0, app_locale="en")
-    return _tracks_from_collection(data.get("collection"))[:limit]
+def _soundcloud_next_params(next_href, query, page_size):
+    """Follow only SoundCloud search pagination; never send OAuth to a supplied host."""
+    try:
+        parsed = urlparse(next_href)
+        if (parsed.scheme != "https" or parsed.hostname != "api-v2.soundcloud.com"
+                or parsed.port not in (None, 443) or parsed.username or parsed.password
+                or parsed.path.rstrip("/") != "/search/tracks"):
+            return None
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    except (TypeError, ValueError):
+        return None
+    params.pop("client_id", None)
+    params.pop("oauth_token", None)
+    params.update(q=query, limit=page_size, linked_partitioning=1, app_locale="en")
+    return params
+
+
+def _search_pages(query, limit, fetch, guest=False):
+    """Fetch at most three pages to replace previews and protected search hits."""
+    page_size = min(200, max(50, limit * 5))
+    params = {"q": query, "limit": page_size, "offset": 0, "linked_partitioning": 1, "app_locale": "en"}
+    tracks, seen, seen_pages = [], set(), set()
+    for _ in range(SC_SEARCH_PAGES):
+        page_key = tuple(sorted((str(k), str(v)) for k, v in params.items()))
+        if page_key in seen_pages:
+            break
+        seen_pages.add(page_key)
+        try:
+            data = fetch(params)
+        except Exception:
+            if not tracks:
+                raise
+            log.warning("SoundCloud search page failed; keeping earlier results")
+            break
+        collection = data.get("collection") or []
+        for track in _tracks_from_collection(collection, guest=guest):
+            if track["id"] not in seen:
+                tracks.append(track)
+                seen.add(track["id"])
+                if len(tracks) >= limit:
+                    return tracks
+        next_href = data.get("next_href")
+        params = _soundcloud_next_params(next_href, query, page_size) if next_href else None
+        if not collection or not params:
+            break
+    return tracks
+
+
+def _search_api(query, limit, guest=False):
+    return _search_pages(query, limit, lambda params: sc_get(f"{SC_API}/search/tracks", _guest=guest, **params),
+                         guest=guest)
 
 
 def _search_ytdlp(query, limit):
-    """Fallback: same API request, but with yt-dlp's client_id handling."""
-    with soundcloud_ytdlp_options({"quiet": True, "no_warnings": True}) as opts:
+    """Fallback: same paginated API, using yt-dlp's client_id and login handling."""
+    with ytdlp_options_for_url("https://soundcloud.com/", {"quiet": True, "no_warnings": True}) as opts:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ie = ydl.get_info_extractor("SoundcloudSearch")
             ie.initialize()
-            data = ie._call_api(f"{SC_API}/search/tracks", query, query={
-                "q": query, "limit": limit * 2, "offset": 0, "app_locale": "en"})
-    return _tracks_from_collection(data.get("collection"))[:limit]
+            return _search_pages(query, limit, lambda params: ie._call_api(
+                f"{SC_API}/search/tracks", query, query=params, headers=getattr(ie, "_HEADERS", {})))
 
 
 def search_soundcloud(query, limit=SEARCH_LIMIT):
     query = " ".join(query.split())
-    cookie_scope = hashlib.sha256(SOUNDCLOUD_COOKIE.encode()).hexdigest()[:16] if SC_COOKIES else "guest"
-    key = "search6:" + cookie_scope + ":" + query.lower()
-    cached = cache_get(key)
+    if not query or limit <= 0:
+        return []
+    key = f"search7:{soundcloud_cookie_scope()}:{limit}:{query.lower()}"
+    cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is not None:
-        return remember_tracks([t for t in cached if is_downloadable(t)])
+        available = [track for track in cached if is_downloadable(track)]
+        if len(available) == len(cached):
+            return remember_tracks(available[:limit])
     try:
         tracks = _search_api(query, limit)
     except Exception as e:
-        log.warning("SoundCloud API search failed (%s), falling back to yt-dlp", e)
+        log.warning("SoundCloud API search failed (%s), falling back to yt-dlp", type(e).__name__)
         tracks = _search_ytdlp(query, limit)
+    if SC_COOKIES.get("oauth_token") and len(tracks) < limit:
+        try:
+            guest_tracks = _search_api(query, limit, guest=True)
+            seen = {track.get("soundcloud_id", track["id"]) for track in tracks}
+            for track in guest_tracks:
+                sc_id = track.get("soundcloud_id", track["id"])
+                if sc_id not in seen:
+                    tracks.append(track)
+                    seen.add(sc_id)
+                    if len(tracks) >= limit:
+                        break
+        except Exception as e:
+            log.info("Guest SoundCloud search unavailable (%s)", type(e).__name__)
     cache_set(key, tracks)
+    return remember_tracks(tracks)
+
+
+def youtube_track_from_entry(entry):
+    """Convert flat YouTube search metadata into a separately labelled track."""
+    if not isinstance(entry, dict):
+        return None
+    video_id = str(entry.get("id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return None
+    try:
+        duration = int(entry.get("duration") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < duration <= MAX_TRACK_SECONDS or entry.get("is_live") or entry.get("live_status") in ("is_live", "is_upcoming"):
+        return None
+    if entry.get("availability") in ("private", "premium_only", "subscriber_only"):
+        return None
+    raw_title = entry.get("track") or entry.get("title") or ""
+    if not raw_title.strip():
+        return None
+    artist = entry.get("artist")
+    artists = [artist] if artist else entry.get("artists") or None
+    if isinstance(artists, str):
+        artists = [artists]
+    uploader = (entry.get("channel") or entry.get("uploader") or "YouTube").removesuffix(" - Topic")
+    artist, title = split_artist_title(raw_title, uploader, artists)
+    return {
+        "id": "yt_" + video_id, "source": "youtube", "name": raw_title,
+        "title": title, "artist": artist, "duration": duration,
+        "cover": entry.get("thumbnail") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+    }
+
+
+def _youtube_options():
+    return {"quiet": True, "no_warnings": True, "skip_download": True,
+            "socket_timeout": 8, "retries": 1, "extractor_retries": 1, "js_runtimes": {"node": {}}}
+
+
+def _search_youtube(query, limit):
+    key = f"ytsearch1:{youtube_cookie_scope()}:{limit}:{query.lower()}"
+    cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
+    if cached is not None:
+        return [track for track in cached if is_downloadable(track)][:limit]
+    opts = {**_youtube_options(), "extract_flat": "in_playlist", "playlistend": min(50, limit * 2)}
+    with ytdlp_options_for_url("https://www.youtube.com/", opts) as options:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(f"ytsearch{min(50, limit * 2)}:{query}", download=False) or {}
+            entries = list(info.get("entries") or [])
+    tracks, seen = [], set()
+    for entry in entries:
+        track = youtube_track_from_entry(entry)
+        if track and track["id"] not in seen and is_downloadable(track):
+            seen.add(track["id"])
+            tracks.append(track)
+            if len(tracks) >= limit:
+                break
+    cache_set(key, tracks)
+    return tracks
+
+
+def _merge_search_results(soundcloud, youtube, limit):
+    """Keep provider order while making alternate versions easy to find."""
+    result, seen = [], set()
+    sc, yt = iter(soundcloud), iter(youtube)
+    while len(result) < limit:
+        added = False
+        for iterator in (sc, sc, yt):
+            for track in iterator:
+                if track["id"] not in seen:
+                    result.append(track)
+                    seen.add(track["id"])
+                    added = True
+                    break
+            if len(result) == limit:
+                break
+        if not added:
+            break
+    return result
+
+
+def search_tracks(query, limit=SEARCH_LIMIT):
+    query = " ".join(query.split())
+    if not query or limit <= 0:
+        return []
+    if not YOUTUBE_SEARCH_ENABLED:
+        return search_soundcloud(query, limit)
+    futures = {
+        "soundcloud": SEARCH_POOL.submit(search_soundcloud, query, limit),
+        "youtube": SEARCH_POOL.submit(_search_youtube, query, limit),
+    }
+    done, pending = wait(futures.values(), timeout=SEARCH_WAIT_SECONDS)
+    for future in pending:
+        future.cancel()
+    results, successes = {}, 0
+    for provider, future in futures.items():
+        if future not in done:
+            log.info("%s search timed out", provider)
+            continue
+        try:
+            results[provider] = future.result()
+            successes += 1
+        except Exception as e:
+            log.warning("%s search unavailable (%s)", provider, type(e).__name__)
+    tracks = _merge_search_results(results.get("soundcloud", []), results.get("youtube", []), limit)
+    if not successes or (not tracks and successes < len(futures)):
+        raise RuntimeError("Music search unavailable or incomplete")
     return remember_tracks(tracks)
 
 
@@ -380,8 +639,9 @@ def ram_tempdir():
         yield d
 
 
-def fetch_bytes(url):
-    r = http.get(url, timeout=30)
+def fetch_bytes(url, guest=False):
+    session = sc_guest_http if guest else http
+    r = session.get(url, timeout=30)
     r.raise_for_status()
     return r.content
 
@@ -439,16 +699,24 @@ def remux_to_m4a(data):
 def download_audio_direct(track):
     """Return (audio_bytes, ext) using the SoundCloud API and parallel HLS download."""
     tc = pick_transcoding(track.get("transcodings") or [])
-    if not tc:
-        raise ProtectedTrackError("No downloadable stream")
+    if not tc or track.get("policy") == "SNIP":
+        raise ProtectedTrackError("No full stream")
+    guest = track.get("auth_mode") == "guest"
     params = {"track_authorization": track["auth"]} if track.get("auth") else {}
-    stream_url = sc_get(tc["url"], **params)["url"]
-    is_mp3 = "mpeg" in tc["mime"] or tc["preset"].startswith("mp3")
-    if tc["protocol"] == "progressive":
-        data = fetch_bytes(stream_url)
+    stream_url = sc_get(tc["url"], _guest=guest, **params)["url"]
+    if "/preview/" in stream_url.lower() or re.search(r"/(?:preview|playlist)/0/30/", stream_url.lower()):
+        raise ProtectedTrackError("Only a preview is available")
+    is_mp3 = "mpeg" in tc["mime"].lower() or tc["preset"].lower().startswith("mp3")
+    if tc["protocol"].lower() in ("progressive", "http"):
+        data = fetch_bytes(stream_url, guest=guest)
     else:
-        init, segments = parse_m3u8(http.get(stream_url, timeout=15).text, stream_url)
-        parts = list(SEGMENT_POOL.map(fetch_bytes, ([init] if init else []) + segments))
+        response = (sc_guest_http if guest else http).get(stream_url, timeout=15)
+        response.raise_for_status()
+        init, segments = parse_m3u8(response.text, stream_url)
+        if not segments:
+            raise RuntimeError("Empty audio playlist")
+        parts = list(SEGMENT_POOL.map(functools.partial(fetch_bytes, guest=guest),
+                                      ([init] if init else []) + segments))
         if is_mp3:
             parts = [clean_mp3_segment(p) for p in parts]
         data = b"".join(parts)
@@ -457,41 +725,81 @@ def download_audio_direct(track):
     return remux_to_m4a(data), "m4a"
 
 
-def download_audio_ytdlp(url):
+def download_audio_ytdlp(url, source="soundcloud", original_only=False, guest=False):
     with ram_tempdir() as d:
+        if original_only:
+            audio_format = "download"
+        elif source == "soundcloud":
+            # yt-dlp labels previews in format_id; never silently send a 30-second clip.
+            audio_format = ('bestaudio[ext=mp3][format_id!*="preview"]/'
+                            'bestaudio[ext=m4a][format_id!*="preview"]/'
+                            'bestaudio[format_id!*="preview"]')
+        else:
+            audio_format = "bestaudio[ext=m4a]/bestaudio"
         opts = {
             "quiet": True, "no_warnings": True, "noplaylist": True,
-            "format": "bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio",
-            "outtmpl": os.path.join(d, "%(id)s.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
+            "format": audio_format,
+            "outtmpl": os.path.join(d, "audio.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
+            "socket_timeout": 20, "retries": 1, "js_runtimes": {"node": {}},
+            "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_TRACK_SECONDS}"),
         }
-        with soundcloud_ytdlp_options(opts) as sc_opts:
-            with yt_dlp.YoutubeDL(sc_opts) as ydl:
+        with ytdlp_options_for_url(url, opts, guest=guest) as cookie_opts:
+            with yt_dlp.YoutubeDL(cookie_opts) as ydl:
                 ydl.extract_info(url, download=True)
-        files = sorted(glob.glob(os.path.join(d, "*")))
+        files = sorted(f for f in glob.glob(os.path.join(d, "audio.*"))
+                       if not f.endswith((".part", ".ytdl", ".json", ".temp")))
         if not files:
             raise RuntimeError("Download failed")
         path = files[0]
+        if os.path.getsize(path) > MAX_UPLOAD_BYTES:
+            raise RuntimeError("File is larger than 50 MB")
         ext = path.rsplit(".", 1)[-1].lower()
         with open(path, "rb") as f:
             data = f.read()
     if ext not in ("mp3", "m4a"):
-        data, ext = remux_to_m4a(data), "m4a"
+        data, ext = to_mp3(data), "mp3"
     return data, ext
 
 
+def _availability_reason(error):
+    text = str(error).lower()
+    if "drm" in text and ("protect" in text or "encrypt" in text):
+        return "drm"
+    if any(phrase in text for phrase in (
+            "geo restrict", "geo-restrict", "georestrict", "not available in your country",
+            "not available in this country", "not available in your region", "not available in your location",
+            "blocked in your country",
+            "not made this video available in your country", "not available from your location")):
+        return "region"
+    if any(phrase in text for phrase in (
+            "requested format is not available", "only a preview", "this track is not available",
+            "this video is unavailable", "video unavailable")):
+        return "unavailable"
+    return None
+
+
 def download_audio(track):
+    source = track.get("source", "soundcloud")
+    original_only = source == "soundcloud" and track.get("policy") == "SNIP"
+    if original_only and not track.get("has_original"):
+        raise ProtectedTrackError("Only a preview is available")
+    tc = pick_transcoding(track.get("transcodings") or []) if source == "soundcloud" else None
+    if tc and not _is_opus(tc) and not original_only:
+        try:
+            return download_audio_direct(track)
+        except Exception as e:
+            log.info("direct download unavailable (%s), trying yt-dlp", type(e).__name__)
     try:
-        return download_audio_direct(track)
-    except ProtectedTrackError:
-        raise
-    except Exception as e:
-        log.warning("direct download failed (%s), falling back to yt-dlp", e)
-    try:
-        return download_audio_ytdlp(track["url"])
-    except yt_dlp.utils.DownloadError as e:
-        msg = str(e)
-        if "DRM" in msg or "geo restrict" in msg.lower() or "not available" in msg.lower():
-            raise ProtectedTrackError(msg) from e
+        return download_audio_ytdlp(track["url"], source=source, original_only=original_only,
+                                    guest=track.get("auth_mode") == "guest")
+    except (yt_dlp.utils.DownloadError, RuntimeError) as e:
+        if source == "youtube" and COBALT_API_URL:
+            try:
+                return _audio_cobalt(track["url"]), "mp3"
+            except Exception as fallback_error:
+                log.info("cobalt audio fallback unavailable (%s)", type(fallback_error).__name__)
+        if isinstance(e, yt_dlp.utils.DownloadError) and _availability_reason(e):
+            raise ProtectedTrackError(str(e)) from e
         raise
 
 
@@ -545,7 +853,7 @@ def tag_audio(data, ext, track, cover):
 
 # ---------- track registry, related tracks, lyrics ----------
 
-_tracks = OrderedDict()  # SoundCloud id -> track (for inline mode, deep links, "Similar")
+_tracks = OrderedDict()  # source-specific id -> track (for inline mode, deep links, "Similar")
 _tracks_lock = threading.Lock()
 
 
@@ -557,24 +865,52 @@ def remember_tracks(tracks):
                 _tracks.move_to_end(tr["id"])
         while len(_tracks) > 5000:
             _tracks.popitem(last=False)
+    # Inline and deep-link buttons may be used after the in-memory registry is gone.
+    for tr in tracks:
+        if tr.get("source") == "youtube" and tr.get("id"):
+            cache_set("yttrack:" + tr["id"], tr)
     return tracks
 
 
 def get_track(track_id):
     with _tracks_lock:
         track = _tracks.get(track_id)
-    if track is None:
-        track = track_from_api(sc_get(f"{SC_API}/tracks/{track_id}"))
-        remember_tracks([track])
+    if track is not None:
+        return track
+    if re.fullmatch(r"yt_[A-Za-z0-9_-]{11}", track_id):
+        track = cache_get("yttrack:" + track_id, ttl=None)
+        if track is None:
+            url = f"https://www.youtube.com/watch?v={track_id[3:]}"
+            with ytdlp_options_for_url(url, _youtube_options()) as opts:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    track = youtube_track_from_entry(ydl.extract_info(url, download=False) or {})
+        if track is None:
+            raise LookupError("YouTube track is no longer available")
+    else:
+        guest_match = re.fullmatch(r"sg_(\d+)", track_id)
+        guest = bool(guest_match)
+        sc_id = guest_match.group(1) if guest else track_id
+        track = track_from_api(sc_get(f"{SC_API}/tracks/{sc_id}", _guest=guest))
+        if guest:
+            track["auth_mode"] = "guest"
+            track["id"] = "sg_" + track["soundcloud_id"]
+    remember_tracks([track])
     return track
 
 
 def related_tracks(track_id, limit=SEARCH_LIMIT):
-    key = "related:" + track_id
-    cached = cache_get(key)
+    if track_id.startswith("yt_"):
+        base = get_track(track_id)
+        return [track for track in search_tracks(base["artist"], limit + 1) if track["id"] != track_id][:limit]
+    base = get_track(track_id)
+    guest = base.get("auth_mode") == "guest"
+    scope = "guest" if guest else soundcloud_cookie_scope()
+    key = f"related2:{scope}:{track_id}"
+    cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is None:
-        data = sc_get(f"{SC_API}/tracks/{track_id}/related", limit=limit * 2, offset=0)
-        cached = _tracks_from_collection(data.get("collection"))[:limit]
+        sc_id = base.get("soundcloud_id") or track_id
+        data = sc_get(f"{SC_API}/tracks/{sc_id}/related", _guest=guest, limit=limit * 2, offset=0)
+        cached = _tracks_from_collection(data.get("collection"), guest=guest)[:limit]
         cache_set(key, cached)
     return remember_tracks([t for t in cached if is_downloadable(t)])
 
@@ -641,6 +977,9 @@ class TooBigError(MediaError):
 
 # part of a cobalt error code -> i18n key of the message for the user
 COBALT_MESSAGES = [
+    ("drm", "err_drm"),
+    ("region", "err_region"),
+    ("geo", "err_region"),
     ("private", "err_private"),
     ("age", "err_age"),
     ("too_long", "err_too_long"),
@@ -773,6 +1112,11 @@ def _media_cobalt(url):
 
 def _ytdlp_error(e):
     text = str(e)
+    reason = _availability_reason(e)
+    if reason == "drm":
+        return MediaError("err_drm")
+    if reason == "region":
+        return MediaError("err_region")
     if "Unsupported URL" in text:
         return MediaError("err_unsupported")
     if "Private" in text or "private" in text:
@@ -827,13 +1171,14 @@ def _media_ytdlp(url):
             "retries": 2,
             "js_runtimes": {"node": {}},
         }
-        if YTDLP_COOKIE_FILE:
-            opts["cookiefile"] = YTDLP_COOKIE_FILE
-        photo = _pinterest_photo(url, opts)
-        if photo:
-            return photo
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True) or {}
+        if is_soundcloud_url(url):
+            opts["format"] = 'bestaudio[format_id!*="preview"]'
+        with ytdlp_options_for_url(url, opts) as cookie_opts:
+            photo = _pinterest_photo(url, cookie_opts)
+            if photo:
+                return photo
+            with yt_dlp.YoutubeDL(cookie_opts) as ydl:
+                info = ydl.extract_info(url, download=True) or {}
         files = sorted(f for f in glob.glob(os.path.join(d, "*"))
                        if not f.endswith((".part", ".ytdl", ".json", ".temp")))
         if not files:
@@ -870,9 +1215,12 @@ def download_media(url):
         raise
     except Exception as e:
         log.warning("yt-dlp failed for %s: %s", url, e)
+        mapped = _ytdlp_error(e)
+        if mapped and mapped.key in ("err_drm", "err_region"):
+            raise mapped from e
         if isinstance(cobalt_error, MediaError):
             raise cobalt_error from e
-        raise _ytdlp_error(e) or MediaError("err_download") from e
+        raise mapped or MediaError("err_download") from e
 
 
 def to_mp3(data):
@@ -887,16 +1235,21 @@ def to_mp3(data):
             return f.read()
 
 
+def _audio_cobalt(url):
+    data = cobalt_request(url, downloadMode="audio", audioFormat="mp3", audioBitrate="192",
+                          tiktokFullAudio=True)
+    if data.get("status") in ("tunnel", "redirect"):
+        return fetch_limited(data["url"])[0]
+    if data.get("status") == "picker" and data.get("audio"):
+        return fetch_limited(data["audio"])[0]
+    raise MediaError("err_audio")
+
+
 def download_media_audio(url):
     """Only the sound of a post, as MP3 bytes."""
     if COBALT_API_URL:
         try:
-            data = cobalt_request(url, downloadMode="audio", audioFormat="mp3", audioBitrate="192",
-                                  tiktokFullAudio=True)
-            if data.get("status") in ("tunnel", "redirect"):
-                return fetch_limited(data["url"])[0]
-            if data.get("status") == "picker" and data.get("audio"):
-                return fetch_limited(data["audio"])[0]
+            return _audio_cobalt(url)
         except Exception as e:
             log.warning("cobalt audio failed for %s: %s", url, e)
     with ram_tempdir() as d:
@@ -906,11 +1259,12 @@ def download_media_audio(url):
             "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
             "js_runtimes": {"node": {}},
         }
-        if YTDLP_COOKIE_FILE:
-            opts["cookiefile"] = YTDLP_COOKIE_FILE
+        if is_soundcloud_url(url):
+            opts["format"] = 'bestaudio[format_id!*="preview"]'
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.extract_info(url, download=True)
+            with ytdlp_options_for_url(url, opts) as cookie_opts:
+                with yt_dlp.YoutubeDL(cookie_opts) as ydl:
+                    ydl.extract_info(url, download=True)
         except Exception as e:
             raise _ytdlp_error(e) or MediaError("err_audio") from e
         files = [f for f in glob.glob(os.path.join(d, "audio.*")) if not f.endswith(".part")]
@@ -1243,9 +1597,10 @@ def results_page(tracks, page, header=""):
     lines = [header.rstrip(), f"<i>{tracks_count(len(tracks))}</i>", ""]
     for i, tr in enumerate(tracks[start:start + TRACKS_PER_PAGE], start + 1):
         # plain number; the duration is <code> so it can be copied with a tap
+        source = " · <i>YouTube</i>" if tr.get("source") == "youtube" else ""
         lines.append(
             f"{i}. <b>{esc(shorten(tr['title']))}</b> — {esc(shorten(tr['artist'], 28))}"
-            f"  <code>{format_duration(tr['duration'])}</code>"
+            f"  <code>{format_duration(tr['duration'])}</code>{source}"
         )
 
     kb = types.InlineKeyboardMarkup()
@@ -1280,7 +1635,7 @@ def send_search(chat_id, query, header=None, effect=None):
     header = header or f"🎧 <b>{esc(query)}</b>"
     try:
         with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
-            tracks = search_soundcloud(query)
+            tracks = search_tracks(query)
     except Exception:
         log.exception("search failed")
         bot.send_message(chat_id, t("search_failed"))
@@ -1363,7 +1718,7 @@ def send_track(chat_id, track):
         return "ok"
     except ProtectedTrackError as e:
         log.info("protected track %s: %s", track["url"], e)
-        mark_protected(track["url"])
+        mark_protected(track)
         return "protected"
     except Exception:
         log.exception("download failed")
@@ -1396,6 +1751,7 @@ def fill_inline_message(track_id, inline_message_id, user_id):
         if inline_message_id in _inline_busy:
             return
         _inline_busy.add(inline_message_id)
+    track = None
     try:
         track = get_track(track_id)
         file_id = file_id_for_inline(track, user_id)
@@ -1405,6 +1761,8 @@ def fill_inline_message(track_id, inline_message_id, user_id):
     except Exception as e:
         log.warning("inline upload failed: %s", e)
         if isinstance(e, ProtectedTrackError):
+            if track:
+                mark_protected(track)
             text = t("inline_protected")
         elif not STORAGE_CHAT_ID and ("403" in str(e) or "chat not found" in str(e)):
             text = t("inline_press_start", bot=BOT_USERNAME)
@@ -1822,7 +2180,7 @@ if bot:
                 t("inline_hint"), start_parameter="inline"))
             return
         try:
-            tracks = search_soundcloud(text)[:20]
+            tracks = search_tracks(text, limit=20)
         except Exception:
             log.exception("inline search failed")
             bot.answer_inline_query(query.id, [], cache_time=5)
@@ -1839,7 +2197,8 @@ if bot:
                 loading.row(types.InlineKeyboardButton(t("btn_load_audio"), callback_data=f"il:{tr['id']}"))
                 results.append(types.InlineQueryResultArticle(
                     id=f"t{tr['id']}", title=tr["title"],
-                    description=f"{tr['artist']} · {format_duration(tr['duration'])}",
+                    description=(f"{shorten(tr['artist'], 180)} · {format_duration(tr['duration'])}"
+                                 + (" · YouTube" if tr.get("source") == "youtube" else "")),
                     thumbnail_url=(tr.get("cover") or "").replace("-t500x500.", "-t300x300.") or None,
                     input_message_content=types.InputTextMessageContent(
                         f"🎧 <b>{esc(tr['title'])}</b> — {esc(tr['artist'])}", parse_mode="HTML"),
