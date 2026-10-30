@@ -29,7 +29,8 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 - 💬 **Inline mode** — type `@yourbot song` in any chat and send the track right there
 - 🎵 Buttons under every track: **Lyrics** (expandable quote), **Similar**, **Share**
 - ⚡ Tracks are downloaded in parallel into RAM, tagged in memory (title, artist, album art)
-  and sent straight to Telegram; repeat requests are instant (cached `file_id`)
+  and sent straight to Telegram; yt-dlp uses four concurrent fragments and 4 MiB HTTP chunks;
+  repeat requests are instant (cached `file_id`)
 - 🛡 SoundCloud results use full, unencrypted streams or originals; previews and known DRM-only tracks are skipped
 - 🟢 ZeroGPU: `@spaces.GPU` audio pre-processing in the Gradio "Identify" tab
   (the bot uses the CPU version by default, set `BOT_USE_GPU=1` to change)
@@ -194,7 +195,9 @@ Check out the configuration reference at https://huggingface.co/docs/hub/spaces-
 ### Persistent cache (survives rebuilds)
 
 The bot saves cache updates atomically before returning, including Telegram file IDs.
-On Hugging Face, **enable persistent storage mounted at `/data`**; the bot automatically
+Disk writes do not block cache reads, YouTube track registrations are batched into one write,
+and malformed entries are ignored instead of breaking subsequent lookups. On Hugging Face,
+**enable persistent storage mounted at `/data`**; the bot automatically
 uses `/data/musics/cache.json`. Alternatively set `CACHE_FILE` to an absolute path on
 an existing persistent volume. An ordinary build/container filesystem is ephemeral:
 setting a path alone does not make it persistent. With no volume the bot logs a warning.
@@ -203,9 +206,11 @@ cache already deleted by a previous rebuild cannot be recovered. Keep this file 
 and out of Git. The same Telegram bot token is needed to reuse cached file IDs.
 
 Music search excludes tracks shorter than 50 seconds on both providers. YouTube search
-also excludes videos over 10 minutes, titles over 140 characters, emoji titles and common
+also excludes videos over 10 minutes, titles over 140 characters and common
 lesson/tutorial/podcast keywords (Uzbek, Russian and English). This is a heuristic, not
-perfect content recognition; some legitimate music may be excluded. Direct social/video
+perfect content recognition; some legitimate music may be excluded. Emoji are removed
+from search queries, track/artist names, lyrics and media filenames instead of causing a
+song to be rejected; the bot's own interface icons are unchanged. Direct social/video
 link downloads are unaffected. Only YouTube search keys are refreshed for the new filter;
 existing Telegram upload caches are preserved.
 
