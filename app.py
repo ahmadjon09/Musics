@@ -81,7 +81,7 @@ MAX_INPUT_SECONDS = 600
 SEARCH_LIMIT = 30
 SEARCH_CACHE_TTL = 30 * 60
 SEARCH_WAIT_SECONDS = 10
-# Once one provider has usable results, do not let a slow peer hide them for 10 s.
+# Once YouTube has answered, do not let a slow SoundCloud peer hide its results.
 SEARCH_GRACE_SECONDS = 0.5
 SC_SEARCH_PAGES = 3
 UNAVAILABLE_TTL = 60 * 60
@@ -774,12 +774,13 @@ def _search_youtube(query, limit):
     query = strip_emojis(query)
     if not query or limit <= 0:
         return []
-    key = f"ytsearch4:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
+    key = f"ytsearch5:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
     cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is not None:
         return [track for track in cached if is_downloadable(track)][:limit]
     url = "https://www.youtube.com/"
-    search_size = min(50, limit * 2)
+    # Keep a small buffer for non-music/filtered entries without fetching 2x pages.
+    search_size = min(50, limit + 5)
 
     def search_once(proxy):
         # Search responses already contain flat video metadata. Do not resolve each
@@ -850,13 +851,14 @@ def search_tracks(query, limit=SEARCH_LIMIT):
     }
     providers = {future: provider for provider, future in futures.items()}
     pending = set(futures.values())
-    results, successes = {}, 0
+    results, successes, completed = {}, 0, set()
     deadline = time.monotonic() + SEARCH_WAIT_SECONDS
 
     def collect(finished):
         nonlocal successes
         for future in finished:
             provider = providers[future]
+            completed.add(provider)
             try:
                 results[provider] = future.result()
                 successes += 1
@@ -869,6 +871,11 @@ def search_tracks(query, limit=SEARCH_LIMIT):
         if not finished:
             break
         collect(finished)
+        if "youtube" not in completed and results.get("soundcloud"):
+            # A fast SoundCloud response must not suppress YouTube music. Keep
+            # waiting for YouTube within the bounded provider window instead of
+            # returning after the short SoundCloud grace period.
+            continue
         if not any(results.values()):
             # Empty/failed providers must not hide a still-running provider.
             continue

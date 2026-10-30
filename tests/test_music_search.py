@@ -451,12 +451,25 @@ class MusicTests(unittest.TestCase):
         self.assertEqual([t['id'] for t in tracks], ['yt_abcdefghijk', 'yt_56789012345'])
         self.assertEqual(tracks[0]['url'], 'https://www.youtube.com/watch?v=abcdefghijk')
         self.assertEqual((tracks[0]['artist'], tracks[0]['title']), ('Artist', 'Song'))
+        self.assertTrue(any(key.startswith('ytsearch5:') for key in self.cache))
         self.assertEqual(ydl_factory.call_args.args[0]['extract_flat'], 'in_playlist')
         self.assertEqual(ydl_factory.call_args.args[0]['retries'], 0)
         self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch'))
         self.assertFalse(extractor.extract_info.call_args.kwargs['process'])
         self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
         self.assertEqual(ydl_factory.call_count, 1)
+
+    def test_youtube_search_uses_a_small_metadata_overfetch_buffer(self):
+        e = self.env
+        extractor = Mock()
+        extractor.__enter__ = Mock(return_value=extractor)
+        extractor.__exit__ = Mock(return_value=False)
+        extractor.extract_info.return_value = {'entries': [youtube_entry()]}
+        ydl_factory = Mock(return_value=extractor)
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=ydl_factory)
+        e['_search_youtube']('artist song', 30)
+        self.assertEqual(ydl_factory.call_args.args[0]['playlistend'], 35)
+        self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch35:'))
 
     def test_youtube_search_stops_flat_generator_after_enough_tracks(self):
         e = self.env
@@ -493,22 +506,36 @@ class MusicTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             e['search_tracks']('song')
 
-    def test_slow_provider_does_not_block_a_successful_other_provider(self):
+    def test_slow_soundcloud_does_not_block_youtube_results(self):
         e = self.env
-        track = e['_tracks_from_collection']([api_track(1)])[0]
+        track = e['youtube_track_from_entry'](youtube_entry())
         release = threading.Event()
         e['SEARCH_WAIT_SECONDS'] = 1
-        e['search_soundcloud'] = Mock(return_value=[track])
-        def slow_youtube(*args):
+        def slow_soundcloud(*args):
             release.wait(2)
             return []
-        e['_search_youtube'] = slow_youtube
+        e['search_soundcloud'] = slow_soundcloud
+        e['_search_youtube'] = Mock(return_value=[track])
         started = time.monotonic()
         try:
             self.assertEqual(e['search_tracks']('song'), [track])
             self.assertLess(time.monotonic() - started, 0.5)
         finally:
             release.set()
+
+    def test_fast_soundcloud_does_not_drop_delayed_youtube_results(self):
+        e = self.env
+        soundcloud = e['_tracks_from_collection']([api_track(1)])[0]
+        youtube = e['youtube_track_from_entry'](youtube_entry())
+        e['SEARCH_WAIT_SECONDS'] = 1
+        e['SEARCH_GRACE_SECONDS'] = 0.01
+        e['search_soundcloud'] = Mock(return_value=[soundcloud])
+        def delayed_youtube(*args):
+            time.sleep(0.05)
+            return [youtube]
+        e['_search_youtube'] = delayed_youtube
+        found = e['search_tracks']('song', limit=5)
+        self.assertEqual([track['id'] for track in found], ['1', 'yt_abcdefghijk'])
 
     def test_empty_partial_search_reports_failure_instead_of_no_matches(self):
         e = self.env
