@@ -77,8 +77,9 @@ up to 30 results; inline search shows up to 20. Search still works if
 one provider fails, although an individual YouTube result is checked only when selected.
 YouTube search consumes yt-dlp's flat search metadata directly, without resolving every
 result into another video extraction, and stops once enough playable results are found.
-Once one provider returns usable tracks, the other gets only a short grace period before
-those tracks are shown, rather than blocking the response for the full provider timeout.
+A fast SoundCloud response does not suppress YouTube music: YouTube is awaited within
+its bounded provider window. Once YouTube has answered, a slow SoundCloud request gets
+only a short grace period before the available results are shown.
 If yt-dlp cannot fetch a YouTube result, the configured cobalt instance is also tried.
 Unavailable-result markers expire after one hour instead of hiding tracks permanently;
 format-selection and network errors remain retryable rather than being marked protected.
