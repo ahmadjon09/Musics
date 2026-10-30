@@ -209,11 +209,13 @@ and out of Git. The same Telegram bot token is needed to reuse cached file IDs.
 Music search excludes tracks shorter than 50 seconds on both providers. YouTube search
 also excludes videos over 10 minutes, titles over 140 characters and common
 lesson/tutorial/podcast keywords (Uzbek, Russian and English). This is a heuristic, not
-perfect content recognition; some legitimate music may be excluded. Emoji are removed
-from search queries, track/artist names, lyrics and media filenames instead of causing a
-song to be rejected; the bot's own interface icons are unchanged. Direct social/video
-link downloads are unaffected. Only YouTube search keys are refreshed for the new filter;
-existing Telegram upload caches are preserved.
+perfect content recognition; some legitimate music may be excluded. Emoji and promotional
+round-bracket notes such as `(Official Video)` are removed from search queries,
+track/artist names, lyrics and media filenames instead of causing a song to be rejected.
+Musical descriptors such as `slowed`, `reverb`, `sped up`, `remix` and `live` are kept as
+plain text without brackets. Em dashes (`—`) become ordinary hyphens (`-`). The bot's own
+interface icons are unchanged. Direct social/video link downloads are unaffected. Only
+YouTube search keys are refreshed for the new filter; existing Telegram upload caches are preserved.
 
 ### YouTube and Instagram link-download requirements
 
