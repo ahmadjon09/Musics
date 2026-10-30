@@ -450,7 +450,7 @@ def format_duration(seconds):
 
 
 def strip_emojis(text):
-    """Remove emoji (including keycaps, flags and ZWJ sequences), preserving plain text."""
+    """Clean external text while retaining musical version descriptors such as slowed."""
     text = "" if text is None else str(text)
     # Keep the keycap alternative first so its number/#/* base is removed too.
     text = re.sub(
@@ -464,6 +464,22 @@ def strip_emojis(text):
         "", text)
     # Remove joiners/selectors left after a multi-person or multiracial emoji.
     text = re.sub(r"[\u200D\u20E3\uFE0E\uFE0F]", "", text)
+    # Remove promotional bracket notes, but retain musical version descriptors as text.
+    version_descriptor = re.compile(
+        r"(?i)\b(?:slowed|reverb|sped\s+up|speed\s+up|nightcore|remix|live|acoustic|"
+        r"unplugged|cover|instrumental|karaoke|remaster(?:ed)?|extended|edit|mix|demo|"
+        r"deluxe|mono|stereo|8d|bass\s+boosted)\b")
+
+    def clean_parenthetical(match):
+        content = match.group(1).strip()
+        return f" {content} " if content and version_descriptor.search(content) else ""
+
+    while "(" in text and ")" in text:
+        cleaned = re.sub(r"[ \t]*\(([^()]*)\)", clean_parenthetical, text)
+        if cleaned == text:
+            break
+        text = cleaned
+    text = text.replace("—", "-")
     return re.sub(r"[ \t]+", " ", text).strip()
 
 

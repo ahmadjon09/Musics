@@ -110,12 +110,20 @@ class MusicTests(unittest.TestCase):
         track = e['youtube_track_from_entry'](youtube_entry(
             title='Artist 👨\u200d👩\u200d👧\u200d👦 - Song 🔥👍🏽🇺🇿 ❤️ ▶️ (Official Audio)'))
         self.assertIsNotNone(track)
-        self.assertEqual(track['name'], 'Artist - Song (Official Audio)')
-        self.assertEqual((track['artist'], track['title']), ('Artist', 'Song (Official Audio)'))
+        self.assertEqual(track['name'], 'Artist - Song')
+        self.assertEqual((track['artist'], track['title']), ('Artist', 'Song'))
         self.assertEqual(e['strip_emojis']('1️⃣ 2️⃣ #️⃣ *️⃣'), '')
         self.assertEqual(e['strip_emojis']('  Text   ✨ stays 🫶 here  '), 'Text stays here')
         self.assertEqual(e['strip_emojis']('12 + 34 = 46 #music *rock* — café'),
-                         '12 + 34 = 46 #music *rock* — café')
+                         '12 + 34 = 46 #music *rock* - café')
+        self.assertEqual(e['strip_emojis']('Song (Official Video) — Remix (feat. Guest)'),
+                         'Song - Remix')
+        self.assertEqual(e['strip_emojis']('Song (slowed)'), 'Song slowed')
+        self.assertEqual(e['strip_emojis']('Song (Slowed + Reverb)'), 'Song Slowed + Reverb')
+        self.assertEqual(e['strip_emojis']('Song (sped up)'), 'Song sped up')
+        self.assertEqual(e['strip_emojis']('Song (Live at Wembley)'), 'Song Live at Wembley')
+        self.assertEqual(e['strip_emojis']('Song (outer (inner) note)'), 'Song')
+        self.assertEqual(e['strip_emojis']('Keep (unclosed'), 'Keep (unclosed')
         self.assertIsNone(e['youtube_track_from_entry'](youtube_entry(title='🔥🎵💿')))
 
     def test_youtube_registry_cache_is_batched(self):
@@ -416,7 +424,7 @@ class MusicTests(unittest.TestCase):
         tracks = e['_search_youtube']('artist song', 5)
         self.assertEqual([t['id'] for t in tracks], ['yt_abcdefghijk', 'yt_56789012345'])
         self.assertEqual(tracks[0]['url'], 'https://www.youtube.com/watch?v=abcdefghijk')
-        self.assertEqual((tracks[0]['artist'], tracks[0]['title']), ('Artist', 'Song (Official Audio)'))
+        self.assertEqual((tracks[0]['artist'], tracks[0]['title']), ('Artist', 'Song'))
         self.assertEqual(ydl_factory.call_args.args[0]['extract_flat'], 'in_playlist')
         self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch'))
         self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
