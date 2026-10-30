@@ -29,8 +29,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 - 💬 **Inline mode** — type `@yourbot song` in any chat and send the track right there
 - 🎵 Buttons under every track: **Lyrics** (expandable quote), **Similar**, **Share**
 - ⚡ Tracks are downloaded in parallel into RAM, tagged in memory (title, artist, album art)
-  and sent straight to Telegram; yt-dlp uses four concurrent fragments and 4 MiB HTTP chunks;
-  repeat requests are instant (cached `file_id`)
+  and sent straight to Telegram; repeat requests are instant (cached `file_id`)
 - 🛡 SoundCloud results use full, unencrypted streams or originals; previews and known DRM-only tracks are skipped
 - 🟢 ZeroGPU: `@spaces.GPU` audio pre-processing in the Gradio "Identify" tab
   (the bot uses the CPU version by default, set `BOT_USE_GPU=1` to change)
@@ -49,7 +48,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `COBALT_API_URL` | no | Your own cobalt instance for link downloads, e.g. `https://<user>-cobalt.hf.space/`. Without it the bot uses yt-dlp (fewer sites, no carousels). |
 | `COBALT_API_KEY` | no | API key of that instance (sent as `Authorization: Api-Key …`) |
 | `SOUNDCLOUD_COOKIE` | no | SoundCloud browser Cookie header, including `oauth_token`; stored as a Secret. Without it, SoundCloud works as a guest. |
-| `YTDLP_COOKIE_FILE` | no | Path outside the repo to a private Netscape-format cookies file for yt-dlp, including YouTube cookies if needed. Never commit cookies. |
+| `YTDLP_COOKIE_FILE` | no | Either a path outside the repo to a private Netscape-format cookie jar, or the jar's full contents pasted directly into this Secret. Used by yt-dlp for YouTube/Instagram when needed. Never commit cookies. |
 | `YOUTUBE_SEARCH_ENABLED` | no | Set to `0` to disable YouTube results in music search (enabled by default). |
 | `WARP_ENABLED` | no | Experimental, opt-in WARP over TCP/443 for YouTube. Set `1` **only if you accept Cloudflare's WARP terms**; see below. |
 | `WARP_STATE_DIR` | no | Private directory outside the repository for the generated WARP identity and pinned client. Defaults to `~/.cache/musics-warp`. |
@@ -85,9 +84,11 @@ A service decides availability using the server's actual outgoing IP and sometim
 account's region or subscription. A US server or a cookie does not guarantee US access
 or unlock every song. Real DRM-protected streams cannot be decrypted by yt-dlp or by
 this bot; a separate available upload is needed. YouTube may also require a valid cookie,
-block datacenter IPs, or restrict some videos. The general `YTDLP_COOKIE_FILE` is copied
-into a temporary private file for each operation, so yt-dlp does not overwrite the
-configured secret. Neither a proxy nor WARP is a DRM bypass.
+block datacenter IPs, or restrict some videos. Whether `YTDLP_COOKIE_FILE` contains a
+path or the pasted Netscape jar itself, yt-dlp receives a temporary private copy for each
+operation, so it does not overwrite the configured secret. A missing Netscape header is
+added automatically, and cookie setup errors do not include the secret in tracebacks.
+Neither a proxy nor WARP is a DRM bypass.
 
 ### Experimental YouTube egress: Cloudflare WARP over TCP
 
@@ -227,6 +228,7 @@ The Instagram fallback extends yt-dlp to keep original photo slides as well as
 videos, including mixed carousels (up to 30 items), rather than downloading video
 thumbnails. Public posts may still require valid Instagram cookies when Instagram
 rate-limits the hosting IP. Supply a private Netscape jar via `YTDLP_COOKIE_FILE`
-(Instagram cookies for Instagram, YouTube cookies for YouTube); never commit it.
+as either a file path or its full pasted contents (Instagram cookies for Instagram,
+YouTube cookies for YouTube); never commit it.
 YouTube bot checks/IP blocks may likewise require cookies and a working
 `YOUTUBE_PROXY`. Dependencies alone cannot bypass provider-side restrictions.

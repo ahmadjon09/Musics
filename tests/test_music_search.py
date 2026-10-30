@@ -373,6 +373,34 @@ class MusicTests(unittest.TestCase):
             with e['ytdlp_options_for_url']('https://soundcloud.com.evil.test/', {}) as opts:
                 self.assertNotIn('soundcloud-secret', Path(opts['cookiefile']).read_text())
 
+    def test_inline_youtube_cookie_secret_uses_a_private_temporary_jar(self):
+        e = self.env
+        # Many browser exports contain only rows, without the Netscape magic header.
+        raw = '.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tinline-secret'
+        e['YTDLP_COOKIE_FILE'] = raw
+        scope = e['youtube_cookie_scope']()
+        self.assertNotIn('inline-secret', scope)
+        with e['ytdlp_options_for_url']('https://www.youtube.com/watch?v=abcdefghijk', {}) as opts:
+            path = Path(opts['cookiefile'])
+            self.assertEqual(path.read_text(), '# Netscape HTTP Cookie File\n' + raw + '\n')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            jar = MozillaCookieJar(str(path))
+            jar.load(ignore_discard=True, ignore_expires=True)
+            self.assertEqual([(c.name, c.value, c.domain) for c in jar],
+                             [('SID', 'inline-secret', '.youtube.com')])
+        self.assertFalse(path.exists())
+        e['YTDLP_COOKIE_FILE'] = raw.replace('inline-secret', 'new-secret')
+        self.assertNotEqual(e['youtube_cookie_scope'](), scope)
+
+    def test_missing_cookie_path_does_not_leak_into_a_download_traceback(self):
+        e = self.env
+        e['YTDLP_COOKIE_FILE'] = '/definitely/missing/cookies.txt'
+        with self.assertRaisesRegex(ValueError, 'download failed') as caught:
+            with e['ytdlp_options_for_url']('https://www.youtube.com/watch?v=abcdefghijk', {}) as opts:
+                self.assertNotIn('cookiefile', opts)
+                raise ValueError('download failed')
+        self.assertIsNone(caught.exception.__context__)
+
     def test_youtube_search_metadata_filter_and_cache(self):
         e = self.env
         entries = [youtube_entry(), youtube_entry(), youtube_entry('12345678901', duration=1500),
@@ -546,8 +574,8 @@ class MusicTests(unittest.TestCase):
         data, ext = e['download_audio_ytdlp']('https://soundcloud.com/a/b')
         self.assertEqual((data, ext), (b'converted', 'mp3'))
         e['to_mp3'].assert_called_once_with(b'opus')
-        self.assertEqual(recorded['concurrent_fragment_downloads'], 4)
-        self.assertEqual(recorded['http_chunk_size'], 4 * 1024 * 1024)
+        self.assertNotIn('concurrent_fragment_downloads', recorded)
+        self.assertNotIn('http_chunk_size', recorded)
         selector = yt_dlp.YoutubeDL({'quiet': True}).build_format_selector(recorded['format'])
         preview = {'format_id': 'hls_mp3_128k_preview', 'ext': 'mp3', 'vcodec': 'none', 'acodec': 'mp3'}
         context = {'formats': [preview], 'incomplete_formats': False, 'has_merged_format': False}
@@ -681,8 +709,11 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(e['_media_ytdlp']('https://www.youtube.com/watch?v=abcdefghijk')['items'][0]['data'], b'song')
         self.assertEqual([opts['proxy'] for opts in seen], [e['YOUTUBE_PROXY'], e['YOUTUBE_PROXY']])
         self.assertTrue(all(opts['hls_prefer_native'] for opts in seen))
-        self.assertTrue(all(opts['concurrent_fragment_downloads'] == 4 for opts in seen))
-        self.assertTrue(all(opts['http_chunk_size'] == 4 * 1024 * 1024 for opts in seen))
+        # Link audio uses the legacy downloader; video retains parallel fragments.
+        self.assertNotIn('concurrent_fragment_downloads', seen[0])
+        self.assertNotIn('http_chunk_size', seen[0])
+        self.assertEqual(seen[1]['concurrent_fragment_downloads'], 4)
+        self.assertEqual(seen[1]['http_chunk_size'], 4 * 1024 * 1024)
         e['download_audio_ytdlp']('https://soundcloud.com/a/b')
         self.assertNotIn('proxy', seen[-1])
 

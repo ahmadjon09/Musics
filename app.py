@@ -360,18 +360,32 @@ def ytdlp_options_for_url(url, options, guest=False):
             yield sc_opts
     elif YTDLP_COOKIE_FILE:
         # yt-dlp saves its cookie jar on exit. Use a private copy to avoid modifying
-        # the configured secret or racing another download.
+        # the configured secret or racing another download. Hosting platforms often
+        # expose secrets as values, so accept either a path or the Netscape jar itself.
         base = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
         with tempfile.TemporaryDirectory(prefix="ytdlp-cookies-", dir=base) as d:
             path = os.path.join(d, "cookies.txt")
             try:
-                shutil.copyfile(YTDLP_COOKIE_FILE, path)
+                if any(c in YTDLP_COOKIE_FILE for c in "\r\n\t"):
+                    with open(path, "w", encoding="utf-8") as f:
+                        if not YTDLP_COOKIE_FILE.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
+                            f.write("# Netscape HTTP Cookie File\n")
+                        f.write(YTDLP_COOKIE_FILE)
+                        if not YTDLP_COOKIE_FILE.endswith(("\r", "\n")):
+                            f.write("\n")
+                else:
+                    shutil.copyfile(YTDLP_COOKIE_FILE, path)
                 os.chmod(path, 0o600)
-            except OSError:
+            except (OSError, ValueError):
+                # Never include the configured value: an inline secret must not leak
+                # through a filename error or become the context of a later exception.
                 log.warning("YTDLP_COOKIE_FILE unavailable; continuing without cookies")
-                yield options
+                cookie_opts = options
             else:
-                yield {**options, "cookiefile": path}
+                cookie_opts = {**options, "cookiefile": path}
+            # Yield outside except/else so a cookie setup error cannot appear in the
+            # traceback of an unrelated yt-dlp failure inside the caller.
+            yield cookie_opts
     else:
         yield options
 
@@ -540,11 +554,15 @@ def soundcloud_cookie_scope():
 def youtube_cookie_scope():
     if not YTDLP_COOKIE_FILE:
         return "guest"
-    try:
-        stat = os.stat(YTDLP_COOKIE_FILE)
-        identity = f"{YTDLP_COOKIE_FILE}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
-    except OSError:
-        identity = f"{YTDLP_COOKIE_FILE}:missing"
+    if any(c in YTDLP_COOKIE_FILE for c in "\r\n\t"):
+        # Hash the secret itself; never try to stat it as a filename.
+        identity = "inline:" + YTDLP_COOKIE_FILE
+    else:
+        try:
+            stat = os.stat(YTDLP_COOKIE_FILE)
+            identity = f"{YTDLP_COOKIE_FILE}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+        except (OSError, ValueError):
+            identity = f"{YTDLP_COOKIE_FILE}:missing"
     return hashlib.sha256(identity.encode()).hexdigest()[:16]
 
 
@@ -932,8 +950,6 @@ def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
             "format": audio_format,
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
             "socket_timeout": 20, "retries": 1, "js_runtimes": {"node": {}},
-            # Native parallel fragments/chunks avoid requiring aria2 or reducing audio quality.
-            "concurrent_fragment_downloads": 4, "http_chunk_size": 4 * 1024 * 1024,
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_TRACK_SECONDS}"),
         }
         if proxy is not None:
@@ -1509,7 +1525,6 @@ def _media_audio_ytdlp_once(url, proxy):
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "format": "bestaudio/best",
             "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
             "js_runtimes": {"node": {}},
-            "concurrent_fragment_downloads": 4, "http_chunk_size": 4 * 1024 * 1024,
         }
         if proxy is not None:
             opts["proxy"] = proxy
