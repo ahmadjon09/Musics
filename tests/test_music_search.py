@@ -9,9 +9,10 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
@@ -137,6 +138,30 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(set(batch), {'yttrack:yt_abcdefghijk', 'yttrack:yt_12345678901'})
         self.assertEqual(tracks[1]['title'], 'Another song')
 
+    def test_unchanged_youtube_registry_does_not_rewrite_persistent_cache(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry())
+        original_set_many = e['cache_set_many']
+        e['cache_set_many'] = Mock(wraps=original_set_many)
+        e['remember_tracks']([track])
+        e['remember_tracks']([track])
+        self.assertEqual(e['cache_set_many'].call_count, 1)
+        updated = dict(track, title='Updated title')
+        e['remember_tracks']([updated])
+        self.assertEqual(e['cache_set_many'].call_count, 2)
+
+    def test_cached_track_cleanup_is_not_skipped_as_an_unchanged_write(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry())
+        legacy = dict(track, name='Artist 🔥 - Song', title='Song 🔥')
+        key = 'yttrack:' + legacy['id']
+        e['cache_set'](key, legacy)
+        e['cache_set_many'] = Mock(wraps=e['cache_set_many'])
+        e['remember_tracks']([legacy])
+        self.assertEqual(e['cache_set_many'].call_count, 1)
+        self.assertEqual(e['cache_get'](key, ttl=None)['name'], 'Artist - Song')
+        self.assertEqual(e['cache_get'](key, ttl=None)['title'], 'Song')
+
     def setUp(self):
         self.now = 1000
         self.cache = {}
@@ -170,6 +195,7 @@ class MusicTests(unittest.TestCase):
             'YOUTUBE_PROXY': '', 'WARP_MANAGER': SimpleNamespace(proxy_url=lambda: None),
             '_YTDLP_PROXY_LOGGER': SimpleNamespace(debug=Mock(), warning=Mock(), error=Mock()),
             'SEARCH_LIMIT': 30, 'SEARCH_CACHE_TTL': 1800, 'SEARCH_WAIT_SECONDS': 1,
+            'SEARCH_GRACE_SECONDS': 0.01, 'FIRST_COMPLETED': FIRST_COMPLETED, 'time': time,
             'SC_SEARCH_PAGES': 3, 'UNAVAILABLE_TTL': 3600, 'MAX_TRACK_SECONDS': 1200,
             'MIN_TRACK_SECONDS': 50, 'MAX_YOUTUBE_MUSIC_SECONDS': 600,
             'MAX_UPLOAD_BYTES': 49 * 1024 * 1024, 'SC_API': 'https://api-v2.soundcloud.com',
@@ -426,9 +452,28 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(tracks[0]['url'], 'https://www.youtube.com/watch?v=abcdefghijk')
         self.assertEqual((tracks[0]['artist'], tracks[0]['title']), ('Artist', 'Song'))
         self.assertEqual(ydl_factory.call_args.args[0]['extract_flat'], 'in_playlist')
+        self.assertEqual(ydl_factory.call_args.args[0]['retries'], 0)
         self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch'))
+        self.assertFalse(extractor.extract_info.call_args.kwargs['process'])
         self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
         self.assertEqual(ydl_factory.call_count, 1)
+
+    def test_youtube_search_stops_flat_generator_after_enough_tracks(self):
+        e = self.env
+        consumed = []
+        def entries():
+            for video_id in ('abcdefghijk', '12345678901', '23456789012'):
+                consumed.append(video_id)
+                yield youtube_entry(video_id)
+        extractor = Mock()
+        extractor.__enter__ = Mock(return_value=extractor)
+        extractor.__exit__ = Mock(return_value=False)
+        extractor.extract_info.return_value = {'entries': entries()}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=Mock(return_value=extractor))
+        tracks = e['_search_youtube']('artist song', 1)
+        self.assertEqual([track['id'] for track in tracks], ['yt_abcdefghijk'])
+        self.assertEqual(consumed, ['abcdefghijk'])
+        self.assertFalse(extractor.extract_info.call_args.kwargs['process'])
 
     def test_merge_and_provider_failure_do_not_hide_other_results(self):
         e = self.env
@@ -452,14 +497,16 @@ class MusicTests(unittest.TestCase):
         e = self.env
         track = e['_tracks_from_collection']([api_track(1)])[0]
         release = threading.Event()
-        e['SEARCH_WAIT_SECONDS'] = 0.05
+        e['SEARCH_WAIT_SECONDS'] = 1
         e['search_soundcloud'] = Mock(return_value=[track])
         def slow_youtube(*args):
             release.wait(2)
             return []
         e['_search_youtube'] = slow_youtube
+        started = time.monotonic()
         try:
             self.assertEqual(e['search_tracks']('song'), [track])
+            self.assertLess(time.monotonic() - started, 0.5)
         finally:
             release.set()
 
@@ -526,6 +573,12 @@ class MusicTests(unittest.TestCase):
         e['download_audio_ytdlp'].side_effect = yt_dlp.utils.DownloadError('HTTP Error 503: Service Unavailable')
         with self.assertRaises(yt_dlp.utils.DownloadError):
             e['download_audio'](youtube)
+        format_error = yt_dlp.utils.DownloadError('Requested format is not available')
+        e['download_audio_ytdlp'].side_effect = format_error
+        with self.assertRaises(yt_dlp.utils.DownloadError) as caught:
+            e['download_audio'](youtube)
+        self.assertIs(caught.exception, format_error)
+        self.assertIsNone(e['_availability_reason'](format_error))
 
     def test_youtube_can_use_configured_cobalt_when_extractor_fails(self):
         e = self.env
@@ -592,6 +645,27 @@ class MusicTests(unittest.TestCase):
         context['formats'] = [preview, full]
         self.assertEqual(list(selector(context))[0]['format_id'], 'hls_mp3_128k')
 
+    def test_youtube_audio_selector_falls_back_to_combined_format(self):
+        e = self.env
+        recorded = {}
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                recorded.update(options)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                Path(recorded['outtmpl'].replace('%(ext)s', 'm4a')).write_bytes(b'audio')
+                return {'id': 'abcdefghijk'}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        data, ext = e['download_audio_ytdlp']('https://youtu.be/abcdefghijk', source='youtube')
+        self.assertEqual((data, ext), (b'audio', 'm4a'))
+        selector = yt_dlp.YoutubeDL({'quiet': True}).build_format_selector(recorded['format'])
+        combined = {'format_id': '18', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'mp4a'}
+        context = {'formats': [combined], 'incomplete_formats': False, 'has_merged_format': False}
+        self.assertEqual(list(selector(context))[0]['format_id'], '18')
+
     def test_soundcloud_link_fallback_uses_the_sc_cookie_and_rejects_previews(self):
         e = self.env
         e['SC_COOKIES'] = {'oauth_token': 'soundcloud-secret'}
@@ -650,7 +724,7 @@ class MusicTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 return False
-            def extract_info(self, query, download=False):
+            def extract_info(self, query, download=False, process=True):
                 if self.options.get('proxy'):
                     raise yt_dlp.utils.DownloadError('Proxy error')
                 return {'entries': [youtube_entry()]}
