@@ -75,10 +75,17 @@ YouTube search runs in parallel; its results are labelled **YouTube** and may be
 different upload or version, so the user chooses which to play. Regular search shows
 up to 30 results; inline search shows up to 20. Search still works if
 one provider fails, although an individual YouTube result is checked only when selected.
+YouTube search consumes yt-dlp's flat search metadata directly, without resolving every
+result into another video extraction, and stops once enough playable results are found.
+Once one provider returns usable tracks, the other gets only a short grace period before
+those tracks are shown, rather than blocking the response for the full provider timeout.
 If yt-dlp cannot fetch a YouTube result, the configured cobalt instance is also tried.
 Unavailable-result markers expire after one hour instead of hiding tracks permanently;
-changing the configured cookie also creates a new availability cache scope. Search results
-are cached for up to 30 minutes, so they may take a little longer to refresh.
+format-selection and network errors remain retryable rather than being marked protected.
+Changing the configured cookie also creates a new availability cache scope. Search results
+are cached for up to 30 minutes, so they may take a little longer to refresh. YouTube audio
+keeps the legacy downloader and falls back to a combined audio/video format when no
+audio-only format is offered; the resulting audio is still converted/tagged as before.
 
 A service decides availability using the server's actual outgoing IP and sometimes the
 account's region or subscription. A US server or a cookie does not guarantee US access

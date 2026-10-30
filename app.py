@@ -29,7 +29,7 @@ import threading
 import time
 import wave
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from urllib.parse import parse_qsl, urljoin, urlparse
 
@@ -81,6 +81,8 @@ MAX_INPUT_SECONDS = 600
 SEARCH_LIMIT = 30
 SEARCH_CACHE_TTL = 30 * 60
 SEARCH_WAIT_SECONDS = 10
+# Once one provider has usable results, do not let a slow peer hide them for 10 s.
+SEARCH_GRACE_SECONDS = 0.5
 SC_SEARCH_PAGES = 3
 UNAVAILABLE_TTL = 60 * 60
 TRACKS_PER_PAGE = 10
@@ -587,7 +589,8 @@ def unavailable_key(track):
     scope = (f"{youtube_cookie_scope()}:{youtube_egress_scope()}" if source == "youtube" else
              "guest" if track.get("auth_mode") == "guest" else soundcloud_cookie_scope())
     url_hash = hashlib.sha256((track.get("url") or "").encode()).hexdigest()[:24]
-    return f"unavailable7:{source}:{scope}:{url_hash}"
+    # v8 invalidates older markers created for retryable format-selection errors.
+    return f"unavailable8:{source}:{scope}:{url_hash}"
 
 
 def mark_protected(track):
@@ -776,27 +779,41 @@ def _search_youtube(query, limit):
     if cached is not None:
         return [track for track in cached if is_downloadable(track)][:limit]
     url = "https://www.youtube.com/"
+    search_size = min(50, limit * 2)
 
     def search_once(proxy):
-        opts = {**_youtube_options(), "extract_flat": "in_playlist", "playlistend": min(50, limit * 2)}
+        # Search responses already contain flat video metadata. Do not resolve each
+        # entry into a second YouTube request; a search has provider/proxy fallbacks,
+        # so spending another extractor retry here only delays usable results.
+        opts = {**_youtube_options(), "extract_flat": "in_playlist", "playlistend": search_size,
+                "retries": 0, "extractor_retries": 0}
         if proxy is not None:
-            opts.update({"proxy": proxy, "socket_timeout": 4, "retries": 0, "extractor_retries": 0})
+            opts.update({"proxy": proxy, "socket_timeout": 4})
             if proxy:
                 opts["logger"] = _YTDLP_PROXY_LOGGER
         with ytdlp_options_for_url(url, opts) as options:
             with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(f"ytsearch{min(50, limit * 2)}:{query}", download=False) or {}
-                return list(info.get("entries") or [])
+                info = ydl.extract_info(f"ytsearch{search_size}:{query}", download=False,
+                                        process=False) or {}
+                entries = info.get("entries") or ()
+                tracks, seen = [], set()
+                try:
+                    for entry in entries:
+                        track = youtube_track_from_entry(entry)
+                        if track and track["id"] not in seen and is_downloadable(track):
+                            seen.add(track["id"])
+                            tracks.append(track)
+                            if len(tracks) >= limit:
+                                break
+                finally:
+                    # A lazy search generator may otherwise fetch continuation pages
+                    # after enough usable results have already been found.
+                    close = getattr(entries, "close", None)
+                    if close:
+                        close()
+                return tracks
 
-    entries = _with_youtube_proxy(url, search_once)
-    tracks, seen = [], set()
-    for entry in entries:
-        track = youtube_track_from_entry(entry)
-        if track and track["id"] not in seen and is_downloadable(track):
-            seen.add(track["id"])
-            tracks.append(track)
-            if len(tracks) >= limit:
-                break
+    tracks = _with_youtube_proxy(url, search_once)
     cache_set(key, tracks)
     return tracks
 
@@ -831,19 +848,41 @@ def search_tracks(query, limit=SEARCH_LIMIT):
         "soundcloud": SEARCH_POOL.submit(search_soundcloud, query, limit),
         "youtube": SEARCH_POOL.submit(_search_youtube, query, limit),
     }
-    done, pending = wait(futures.values(), timeout=SEARCH_WAIT_SECONDS)
+    providers = {future: provider for provider, future in futures.items()}
+    pending = set(futures.values())
+    results, successes = {}, 0
+    deadline = time.monotonic() + SEARCH_WAIT_SECONDS
+
+    def collect(finished):
+        nonlocal successes
+        for future in finished:
+            provider = providers[future]
+            try:
+                results[provider] = future.result()
+                successes += 1
+            except Exception as e:
+                log.warning("%s search unavailable (%s)", provider, type(e).__name__)
+
+    while pending:
+        remaining = max(0, deadline - time.monotonic())
+        finished, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+        if not finished:
+            break
+        collect(finished)
+        if not any(results.values()):
+            # Empty/failed providers must not hide a still-running provider.
+            continue
+        if pending:
+            # Give the other provider a brief chance to contribute alternatives,
+            # then return the useful results instead of waiting the full timeout.
+            grace = min(SEARCH_GRACE_SECONDS, max(0, deadline - time.monotonic()))
+            if grace:
+                finished, pending = wait(pending, timeout=grace)
+                collect(finished)
+        break
     for future in pending:
         future.cancel()
-    results, successes = {}, 0
-    for provider, future in futures.items():
-        if future not in done:
-            log.info("%s search timed out", provider)
-            continue
-        try:
-            results[provider] = future.result()
-            successes += 1
-        except Exception as e:
-            log.warning("%s search unavailable (%s)", provider, type(e).__name__)
+        log.info("%s search timed out", providers[future])
     tracks = _merge_search_results(results.get("soundcloud", []), results.get("youtube", []), limit)
     if not successes or (not tracks and successes < len(futures)):
         raise RuntimeError("Music search unavailable or incomplete")
@@ -960,7 +999,9 @@ def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
                             'bestaudio[ext=m4a][format_id!*="preview"]/'
                             'bestaudio[format_id!*="preview"]')
         else:
-            audio_format = "bestaudio[ext=m4a]/bestaudio"
+            # Some YouTube videos expose only a combined audio/video format.
+            # Keep the legacy audio path, but allow yt-dlp's documented /best fallback.
+            audio_format = "bestaudio[ext=m4a]/bestaudio/best"
         opts = {
             "quiet": True, "no_warnings": True, "noplaylist": True,
             "format": audio_format,
@@ -1009,7 +1050,9 @@ def _availability_reason(error):
             "not made this video available in your country", "not available from your location")):
         return "region"
     if any(phrase in text for phrase in (
-            "requested format is not available", "only a preview", "this track is not available",
+            # A selector/format mismatch is retryable (another client, route or
+            # yt-dlp update may expose a usable format), not permanent unavailability.
+            "only a preview", "this track is not available",
             "this video is unavailable", "video unavailable")):
         return "unavailable"
     return None
@@ -1101,6 +1144,8 @@ def remember_tracks(tracks):
     youtube = {}
     with _tracks_lock:
         for tr in tracks:
+            # Keep a snapshot: a cached dict may be the same object we clean below.
+            before = dict(tr)
             # Also clean entries restored from an older persistent cache.
             for field in ("name", "title", "artist"):
                 if field in tr:
@@ -1113,12 +1158,17 @@ def remember_tracks(tracks):
                 _tracks[tr["id"]] = tr
                 _tracks.move_to_end(tr["id"])
             if tr.get("source") == "youtube" and tr.get("id"):
-                youtube["yttrack:" + tr["id"]] = tr
+                key = "yttrack:" + tr["id"]
+                # Search cache hits still pass through the in-memory registry. Avoid
+                # rewriting the persistent JSON when the restored track is unchanged.
+                if cache_get(key, ttl=None) != before:
+                    youtube[key] = tr
         while len(_tracks) > 5000:
             _tracks.popitem(last=False)
     # Inline and deep-link buttons may be used after the in-memory registry is gone.
     # One batch fsync is much faster than rewriting the whole JSON file per result.
-    cache_set_many(youtube)
+    if youtube:
+        cache_set_many(youtube)
     return tracks
 
 
