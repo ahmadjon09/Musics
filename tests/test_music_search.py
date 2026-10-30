@@ -30,7 +30,7 @@ source = ast.parse(Path('app.py').read_text())
 FUNCTIONS = {
     'soundcloud_ytdlp_options', 'is_soundcloud_url', 'is_youtube_url', 'youtube_proxy',
     'youtube_egress_scope', '_with_youtube_proxy', 'ytdlp_options_for_url', 'sc_get',
-    'format_duration', 'split_artist_title', '_is_usable', '_is_opus', 'pick_transcoding',
+    'format_duration', 'strip_emojis', 'split_artist_title', '_is_usable', '_is_opus', 'pick_transcoding',
     'track_from_api', 'ProtectedTrackError', 'soundcloud_cookie_scope', 'youtube_cookie_scope',
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
@@ -95,8 +95,7 @@ class MusicTests(unittest.TestCase):
         e = self.env
         for changes in ({'duration': 49}, {'duration': 1200},
                         {'title': 'Python dars 1'}, {'title': 'Guitar tutorial'},
-                        {'title': 'Урок математики'}, {'title': 'Song 🔥'},
-                        {'title': 'A' * 141}):
+                        {'title': 'Урок математики'}, {'title': 'A' * 141}):
             self.assertIsNone(e['youtube_track_from_entry'](youtube_entry(**changes)), changes)
         for seconds in (50, 600):
             self.assertIsNotNone(e['youtube_track_from_entry'](youtube_entry(duration=seconds)))
@@ -105,6 +104,30 @@ class MusicTests(unittest.TestCase):
         self.assertFalse(e['is_downloadable'](track))
         track['duration'] = 50
         self.assertTrue(e['is_downloadable'](track))
+
+    def test_emoji_are_removed_without_hiding_the_song(self):
+        e = self.env
+        track = e['youtube_track_from_entry'](youtube_entry(
+            title='Artist 👨\u200d👩\u200d👧\u200d👦 - Song 🔥👍🏽🇺🇿 ❤️ ▶️ (Official Audio)'))
+        self.assertIsNotNone(track)
+        self.assertEqual(track['name'], 'Artist - Song (Official Audio)')
+        self.assertEqual((track['artist'], track['title']), ('Artist', 'Song (Official Audio)'))
+        self.assertEqual(e['strip_emojis']('1️⃣ 2️⃣ #️⃣ *️⃣'), '')
+        self.assertEqual(e['strip_emojis']('  Text   ✨ stays 🫶 here  '), 'Text stays here')
+        self.assertEqual(e['strip_emojis']('12 + 34 = 46 #music *rock* — café'),
+                         '12 + 34 = 46 #music *rock* — café')
+        self.assertIsNone(e['youtube_track_from_entry'](youtube_entry(title='🔥🎵💿')))
+
+    def test_youtube_registry_cache_is_batched(self):
+        e = self.env
+        e['cache_set_many'] = Mock()
+        tracks = [e['youtube_track_from_entry'](youtube_entry()),
+                  e['youtube_track_from_entry'](youtube_entry('12345678901', title='Another song ✨'))]
+        e['remember_tracks'](tracks)
+        e['cache_set_many'].assert_called_once()
+        batch = e['cache_set_many'].call_args.args[0]
+        self.assertEqual(set(batch), {'yttrack:yt_abcdefghijk', 'yttrack:yt_12345678901'})
+        self.assertEqual(tracks[1]['title'], 'Another song')
 
     def setUp(self):
         self.now = 1000
@@ -122,6 +145,10 @@ class MusicTests(unittest.TestCase):
         def cache_set(key, value):
             self.cache[key] = (self.now, value)
 
+        def cache_set_many(values):
+            for key, value in values.items():
+                cache_set(key, value)
+
         self.env = {
             'InstagramMediaIE': InstagramMediaIE, 'is_instagram_post': is_instagram_post,
             'MAX_CAROUSEL_ITEMS': 30, 're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
@@ -130,6 +157,7 @@ class MusicTests(unittest.TestCase):
             'contextmanager': contextmanager, 'MozillaCookieJar': MozillaCookieJar,
             'http': self.http, 'sc_guest_http': self.guest_http, 'yt_dlp': yt_dlp,
             'log': logging.getLogger('test'), 'cache_get': cache_get, 'cache_set': cache_set,
+            'cache_set_many': cache_set_many,
             'SOUNDCLOUD_COOKIE': '', 'SC_COOKIES': {}, 'YTDLP_COOKIE_FILE': '', 'COBALT_API_URL': '',
             'YOUTUBE_PROXY': '', 'WARP_MANAGER': SimpleNamespace(proxy_url=lambda: None),
             '_YTDLP_PROXY_LOGGER': SimpleNamespace(debug=Mock(), warning=Mock(), error=Mock()),
@@ -518,6 +546,8 @@ class MusicTests(unittest.TestCase):
         data, ext = e['download_audio_ytdlp']('https://soundcloud.com/a/b')
         self.assertEqual((data, ext), (b'converted', 'mp3'))
         e['to_mp3'].assert_called_once_with(b'opus')
+        self.assertEqual(recorded['concurrent_fragment_downloads'], 4)
+        self.assertEqual(recorded['http_chunk_size'], 4 * 1024 * 1024)
         selector = yt_dlp.YoutubeDL({'quiet': True}).build_format_selector(recorded['format'])
         preview = {'format_id': 'hls_mp3_128k_preview', 'ext': 'mp3', 'vcodec': 'none', 'acodec': 'mp3'}
         context = {'formats': [preview], 'incomplete_formats': False, 'has_merged_format': False}
@@ -651,6 +681,8 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(e['_media_ytdlp']('https://www.youtube.com/watch?v=abcdefghijk')['items'][0]['data'], b'song')
         self.assertEqual([opts['proxy'] for opts in seen], [e['YOUTUBE_PROXY'], e['YOUTUBE_PROXY']])
         self.assertTrue(all(opts['hls_prefer_native'] for opts in seen))
+        self.assertTrue(all(opts['concurrent_fragment_downloads'] == 4 for opts in seen))
+        self.assertTrue(all(opts['http_chunk_size'] == 4 * 1024 * 1024 for opts in seen))
         e['download_audio_ytdlp']('https://soundcloud.com/a/b')
         self.assertNotIn('proxy', seen[-1])
 

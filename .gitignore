@@ -24,6 +24,7 @@ Thumbs.db
 # Runtime cache
 cache.json
 cache.json.tmp
+.cache-*.tmp
 
 # Browser session cookies are secrets
 cookie.txt

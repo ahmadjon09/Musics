@@ -121,43 +121,94 @@ if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
 # ==========================================
 
 _cache_lock = threading.Lock()
+_cache_write_lock = threading.Lock()
+
+
+def _read_cache(path):
+    """Read valid entries; one damaged entry must not break every cache lookup."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("Cache must be an object")
+    return {
+        key: item for key, item in data.items()
+        if isinstance(item, dict) and "v" in item
+        and isinstance(item.get("t"), (int, float)) and not isinstance(item.get("t"), bool)
+    }
+
+
 try:
     load_path = CACHE_FILE if os.path.exists(CACHE_FILE) else _LEGACY_CACHE_FILE
-    with open(load_path, encoding="utf-8") as f:
-        _cache = json.load(f)
-    if not isinstance(_cache, dict):
-        raise ValueError("Cache must be an object")
+    _cache = _read_cache(load_path)
     log.info("📦 Loaded %d cache entries", len(_cache))
-except (OSError, ValueError):
+except FileNotFoundError:
     _cache = {}
+except (OSError, ValueError, TypeError) as e:
+    _cache = {}
+    log.warning("Failed to read cache; starting empty: %s", e)
 
 
 def _save_cache():
-    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-    tmp = CACHE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(_cache, f, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, CACHE_FILE)
+    """Serialize under the read lock, but never block cache reads during disk I/O."""
+    with _cache_write_lock:
+        with _cache_lock:
+            payload = json.dumps(_cache, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        directory = os.path.dirname(CACHE_FILE)
+        os.makedirs(directory, exist_ok=True)
+        tmp = None
+        try:
+            # A unique same-directory file is atomic and cannot collide with another writer.
+            with tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix=".cache-",
+                                             suffix=".tmp", delete=False) as f:
+                tmp = f.name
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, CACHE_FILE)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
 
 
 def cache_get(key, ttl=CACHE_TTL):
     with _cache_lock:
         item = _cache.get(key)
-    if item and (ttl is None or time.time() - item["t"] < ttl):
+        if not isinstance(item, dict) or "v" not in item:
+            return None
+        timestamp = item.get("t")
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+            return None
+        if ttl is not None and not 0 <= time.time() - timestamp < ttl:
+            return None
         return item["v"]
-    return None
+
+
+def cache_set_many(values):
+    """Persist a batch with one disk write instead of one full-file write per item."""
+    if not values:
+        return
+    try:
+        # Reject a non-JSON value before it can poison all later in-memory saves.
+        json.dumps(values, ensure_ascii=False)
+    except (TypeError, ValueError) as e:
+        log.warning("Failed to serialize cache update: %s", e)
+        return
+    now = time.time()
+    with _cache_lock:
+        for key, value in values.items():
+            _cache[key] = {"v": value, "t": now}
+    # Save before returning: rebuilds/stops can kill a daemon's pending writes.
+    try:
+        _save_cache()
+    except (OSError, TypeError, ValueError) as e:
+        log.warning("Failed to save cache: %s", e)
 
 
 def cache_set(key, value):
-    with _cache_lock:
-        _cache[key] = {"v": value, "t": time.time()}
-        # Save before returning: rebuilds/stops can kill a daemon's pending writes.
-        try:
-            _save_cache()
-        except OSError as e:
-            log.warning("Failed to save cache: %s", e)
+    cache_set_many({key: value})
 
 
 # Migrate the old local cache when a persistent volume is first configured.
@@ -384,10 +435,29 @@ def format_duration(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+def strip_emojis(text):
+    """Remove emoji (including keycaps, flags and ZWJ sequences), preserving plain text."""
+    text = "" if text is None else str(text)
+    # Keep the keycap alternative first so its number/#/* base is removed too.
+    text = re.sub(
+        r"[0-9#*]\uFE0F?\u20E3"
+        r"|[\U0001F000-\U0001FAFF\U000E0000-\U000E007F]"
+        r"|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u2199\u21A9\u21AA"
+        r"\u231A\u231B\u2328\u23CF\u23E9-\u23F3\u23F8-\u23FA\u24C2"
+        r"\u25AA\u25AB\u25B6\u25C0\u25FB-\u25FE\u2600-\u27BF"
+        r"\u2934\u2935\u2B05-\u2B07\u2B1B\u2B1C\u2B50\u2B55"
+        r"\u3030\u303D\u3297\u3299]",
+        "", text)
+    # Remove joiners/selectors left after a multi-person or multiracial emoji.
+    text = re.sub(r"[\u200D\u20E3\uFE0E\uFE0F]", "", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
 def split_artist_title(raw_title, uploader, artists=None):
     """'Artist - Song' -> ('Artist', 'Song'); falls back to the uploader name."""
-    title = " ".join((raw_title or "").split()) or "Unknown title"
-    artist = ", ".join(artists) if artists else ""
+    title = strip_emojis(raw_title) or "Unknown title"
+    artist = ", ".join(filter(None, (strip_emojis(a) for a in artists))) if artists else ""
+    uploader = strip_emojis(uploader)
     m = re.match(r"^(.+?)\s+[-–—]\s+(.+)$", title)
     if m:
         if not artist:
@@ -444,7 +514,7 @@ def track_from_api(item):
         "id": str(item.get("id") or ""),
         "soundcloud_id": str(item.get("id") or ""),
         "source": "soundcloud",
-        "name": " ".join((item.get("title") or "Unknown title").split()),
+        "name": strip_emojis(item.get("title")) or "Unknown title",
         "title": title,
         "artist": artist,
         "duration": int((item.get("full_duration") or item.get("duration") or 0) / 1000),
@@ -580,7 +650,7 @@ def _search_ytdlp(query, limit):
 
 
 def search_soundcloud(query, limit=SEARCH_LIMIT):
-    query = " ".join(query.split())
+    query = strip_emojis(query)
     if not query or limit <= 0:
         return []
     key = f"search7:{soundcloud_cookie_scope()}:{limit}:{query.lower()}"
@@ -615,11 +685,10 @@ def is_music_video(title, duration):
     """Conservative search-only heuristic; direct video links are not restricted."""
     if not MIN_TRACK_SECONDS <= duration <= MAX_YOUTUBE_MUSIC_SECONDS:
         return False
-    if not title.strip() or len(title) > 140:
+    title = strip_emojis(title)
+    if not title or len(title) > 140:
         return False
-    # Emoji-heavy clickbait, shorts and ordinary educational/spoken videos.
-    if re.search(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", title):
-        return False
+    # Emoji are stripped from the displayed title, not a reason to hide a song.
     return not re.search(
         r"(?i)(?<!\w)(?:tutorials?|lessons?|lectures?|podcasts?|interviews?|vlogs?|"
         r"webinars?|courses?|dars(?:lar|lik)?|saboq|maruza|ma['’]?ruza|"
@@ -642,7 +711,7 @@ def youtube_track_from_entry(entry):
         return None
     if entry.get("availability") in ("private", "premium_only", "subscriber_only"):
         return None
-    raw_title = entry.get("track") or entry.get("title") or ""
+    raw_title = strip_emojis(entry.get("track") or entry.get("title"))
     if not is_music_video(raw_title, duration):
         return None
     artist = entry.get("artist")
@@ -665,7 +734,10 @@ def _youtube_options():
 
 
 def _search_youtube(query, limit):
-    key = f"ytsearch3:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
+    query = strip_emojis(query)
+    if not query or limit <= 0:
+        return []
+    key = f"ytsearch4:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
     cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is not None:
         return [track for track in cached if is_downloadable(track)][:limit]
@@ -716,7 +788,7 @@ def _merge_search_results(soundcloud, youtube, limit):
 
 
 def search_tracks(query, limit=SEARCH_LIMIT):
-    query = " ".join(query.split())
+    query = strip_emojis(query)
     if not query or limit <= 0:
         return []
     if not YOUTUBE_SEARCH_ENABLED:
@@ -860,6 +932,8 @@ def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
             "format": audio_format,
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
             "socket_timeout": 20, "retries": 1, "js_runtimes": {"node": {}},
+            # Native parallel fragments/chunks avoid requiring aria2 or reducing audio quality.
+            "concurrent_fragment_downloads": 4, "http_chunk_size": 4 * 1024 * 1024,
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_TRACK_SECONDS}"),
         }
         if proxy is not None:
@@ -992,17 +1066,27 @@ _tracks_lock = threading.Lock()
 
 
 def remember_tracks(tracks):
+    youtube = {}
     with _tracks_lock:
         for tr in tracks:
+            # Also clean entries restored from an older persistent cache.
+            for field in ("name", "title", "artist"):
+                if field in tr:
+                    tr[field] = strip_emojis(tr[field])
+            if not tr.get("title"):
+                tr["title"] = "Unknown title"
+            if not tr.get("artist"):
+                tr["artist"] = "Unknown artist"
             if tr.get("id"):
                 _tracks[tr["id"]] = tr
                 _tracks.move_to_end(tr["id"])
+            if tr.get("source") == "youtube" and tr.get("id"):
+                youtube["yttrack:" + tr["id"]] = tr
         while len(_tracks) > 5000:
             _tracks.popitem(last=False)
     # Inline and deep-link buttons may be used after the in-memory registry is gone.
-    for tr in tracks:
-        if tr.get("source") == "youtube" and tr.get("id"):
-            cache_set("yttrack:" + tr["id"], tr)
+    # One batch fsync is much faster than rewriting the whole JSON file per result.
+    cache_set_many(youtube)
     return tracks
 
 
@@ -1055,10 +1139,11 @@ LRCLIB_HEADERS = {"User-Agent": "Musics Telegram bot (https://github.com/ahmadjo
 
 def fetch_lyrics(artist="", title="", query=""):
     """Plain lyrics from lrclib.net (free, no API key). Returns (lyrics, artist, title) or None."""
+    artist, title, query = strip_emojis(artist), strip_emojis(title), strip_emojis(query)
     key = "lyrics:" + (query or f"{artist}|{title}").lower()
     cached = cache_get(key, ttl=7 * CACHE_TTL)
     if cached is not None:
-        return tuple(cached) if cached else None
+        return tuple(strip_emojis(part) for part in cached) if cached else None
     attempts = [{"q": query}] if query else [{"track_name": title, "artist_name": artist},
                                              {"q": f"{artist} {title}"}]
     found = None
@@ -1070,7 +1155,8 @@ def fetch_lyrics(artist="", title="", query=""):
             items = []
         hit = next((i for i in items if i.get("plainLyrics")), None)
         if hit:
-            found = (hit["plainLyrics"].strip(), hit.get("artistName") or artist, hit.get("trackName") or title)
+            found = (strip_emojis(hit["plainLyrics"]), strip_emojis(hit.get("artistName") or artist),
+                     strip_emojis(hit.get("trackName") or title))
             break
     cache_set(key, list(found) if found else [])
     return found
@@ -1158,7 +1244,7 @@ def media_kind(name="", content_type=""):
 
 
 def media_item(kind, data, name):
-    return {"kind": kind, "data": data, "name": name}
+    return {"kind": kind, "data": data, "name": strip_emojis(name)}
 
 
 def fetch_limited(url, limit=MAX_UPLOAD_BYTES):
@@ -1282,7 +1368,7 @@ def _pinterest_photo(url, opts):
                 continue
             ext = _ext(thumb["url"])
             return {"items": [media_item("photo", blob, "pinterest." + (ext if ext in PHOTO_EXT else "jpg"))],
-                    "title": info.get("title")}
+                    "title": strip_emojis(info.get("title")) or None}
         except TooBigError:
             raise
         except Exception as e:
@@ -1309,6 +1395,8 @@ def _media_ytdlp_once(url, proxy):
             "socket_timeout": 20,
             "retries": 2,
             "js_runtimes": {"node": {}},
+            "concurrent_fragment_downloads": 4,
+            "http_chunk_size": 4 * 1024 * 1024,
         }
         if proxy is not None:
             opts["proxy"] = proxy
@@ -1347,7 +1435,7 @@ def _media_ytdlp_once(url, proxy):
                 items.append(media_item(media_kind(path), f.read(), os.path.basename(path)))
         if not items:
             raise TooBigError()
-        return {"items": items, "title": info.get("title")}
+        return {"items": items, "title": strip_emojis(info.get("title")) or None}
 
 
 def download_media(url):
@@ -1421,6 +1509,7 @@ def _media_audio_ytdlp_once(url, proxy):
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "format": "bestaudio/best",
             "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
             "js_runtimes": {"node": {}},
+            "concurrent_fragment_downloads": 4, "http_chunk_size": 4 * 1024 * 1024,
         }
         if proxy is not None:
             opts["proxy"] = proxy
@@ -1537,13 +1626,13 @@ def identify(path, use_gpu=True):
     meta = {m.get("title"): m.get("text") for sec in track.get("sections") or []
             for m in sec.get("metadata") or [] if m.get("title")}
     return {
-        "title": track.get("title") or "Unknown title",
-        "artist": track.get("subtitle") or "Unknown artist",
+        "title": strip_emojis(track.get("title")) or "Unknown title",
+        "artist": strip_emojis(track.get("subtitle")) or "Unknown artist",
         "url": track.get("url"),
         "cover": (track.get("images") or {}).get("coverarthq") or (track.get("images") or {}).get("coverart"),
-        "album": meta.get("Album"),
-        "released": meta.get("Released"),
-        "genre": (track.get("genres") or {}).get("primary"),
+        "album": strip_emojis(meta.get("Album")) or None,
+        "released": strip_emojis(meta.get("Released")) or None,
+        "genre": strip_emojis((track.get("genres") or {}).get("primary")) or None,
     }
 
 
@@ -1596,15 +1685,17 @@ def _recall(chat_id, message_id):
 # ---------- small helpers ----------
 
 def esc(text):
-    return html.escape(str(text or ""))
+    # Dynamic text comes from users/providers; the bot's own UI emoji stay intact.
+    return html.escape(strip_emojis(text))
 
 
 def shorten(text, limit=42):
-    text = str(text or "")
+    text = strip_emojis(text)
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 def safe_filename(name):
+    name = strip_emojis(name)
     return re.sub(r'[\\/:*?"<>|]+', " ", name).strip()[:100] or "audio"
 
 

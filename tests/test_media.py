@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 # Load only the downloader functions; importing app starts the bot/UI and needs GPU dependencies.
 tree = ast.parse(Path('app.py').read_text())
-names = {'MediaError', 'TooBigError', 'is_youtube_url', '_ext', 'media_kind', 'media_item', '_fetch_picker_entry', '_media_cobalt', '_pinterest_photo'}
+names = {'MediaError', 'TooBigError', 'is_youtube_url', '_ext', 'strip_emojis', 'media_kind', 'media_item', '_fetch_picker_entry', '_media_cobalt', '_pinterest_photo'}
 module = ast.Module(body=[n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names], type_ignores=[])
 env = {'re': re, 'urlparse': urlparse, 'log': logging.getLogger('test'),
        'VIDEO_EXT': {'mp4', 'webm'}, 'PHOTO_EXT': {'jpg', 'jpeg', 'png', 'webp'},
