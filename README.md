@@ -53,6 +53,9 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `WARP_ENABLED` | no | Experimental, opt-in WARP over TCP/443 for YouTube. Set `1` **only if you accept Cloudflare's WARP terms**; see below. |
 | `WARP_STATE_DIR` | no | Private directory outside the repository for the generated WARP identity and pinned client. Defaults to `~/.cache/musics-warp`. |
 | `YOUTUBE_PROXY` | no | Trusted HTTP(S) or SOCKS5 proxy used only for YouTube yt-dlp requests; takes precedence over `WARP_ENABLED`. Store credential-bearing URLs as Secrets. |
+| `DB_FILE` | no | Path of the SQLite cache database. Defaults to `/data/musics/cache.db` when `/data` exists (persistent volume), otherwise `cache.db` next to `app.py`. A legacy `CACHE_FILE=*.json` value is mapped to a sibling `.db` file and migrated once. |
+| `YOUTUBE_MUSIC_SEARCH` | no | `1` (default): YouTube results are searched on `music.youtube.com` first (songs only) and ranked so official music releases (Topic/VEVO channels, "official audio/video", lyrics) come first; plain web search is the fallback. Set `0` to search the web directly. |
+| `TG_READ_TIMEOUT` | no | Read timeout in seconds for Telegram Bot API calls (default `25`). pyTelegramBotAPI retries transient errors (`RETRY_ON_ERROR`) 3 times; file uploads use `UPLOAD_TIMEOUT=180` s so a 50 MB file is never cut off mid-transfer. |
 
 ### SoundCloud login (optional)
 
@@ -151,6 +154,23 @@ fallback, an existing cobalt instance can instead run on a separate trusted mach
 working YouTube connection; protect that service from abuse and set `COBALT_API_URL`.
 Running cobalt in another HF Space does not necessarily change its network reputation.
 
+### Faster, more reliable YouTube downloads on HF
+
+- **Age-gated videos** (`Sign in to confirm your age`, as in the logs for some videos):
+  supply YouTube cookies via `YTDLP_COOKIE_FILE` (private Netscape jar). The configured
+  cobalt instance is tried as an audio fallback when yt-dlp extraction fails.
+- **Same-egress downloads:** for YouTube links the bot asks cobalt for `alwaysProxy: true`,
+  so the media is tunneled from the same IP that fetched the signed stream URL (YouTube
+  media URLs are IP-bound). With `YOUTUBE_PROXY`/`WARP_ENABLED`, yt-dlp uses the proxy for
+  both extraction and transfer and prefers its native HLS downloader (`hls_prefer_native`).
+- **Speed knobs already enabled:** media downloads use `concurrent_fragment_downloads: 4`
+  and `http_chunk_size: 4 MB`; SoundCloud direct streams download all HLS segments in
+  parallel (24 workers) into RAM; temporary files live in `/dev/shm`. Large Telegram
+  uploads get `UPLOAD_TIMEOUT=180` s instead of the 30 s default, so a ~50 MB track is
+  no longer cut off mid-upload.
+- **Telegram API via Cloudflare:** `TELEGRAM_API_URL` (Worker snippet above) is required
+  on HF; API calls are retried automatically and answered within `TG_READ_TIMEOUT`.
+
 ### Link downloads (cobalt)
 
 The public `api.cobalt.tools` is protected and not allowed for other projects, so run your
@@ -201,29 +221,76 @@ BOT_TOKEN=... python app.py
 
 Check out the configuration reference at https://huggingface.co/docs/hub/spaces-config-reference
 
-### Persistent cache (survives rebuilds)
+### Persistent cache — SQLite (survives restarts and rebuilds)
 
-The bot saves cache updates atomically before returning, including Telegram file IDs.
-Disk writes do not block cache reads, YouTube track registrations are batched into one write,
-and malformed entries are ignored instead of breaking subsequent lookups. On Hugging Face,
-**enable persistent storage mounted at `/data`**; the bot automatically
-uses `/data/musics/cache.json`. Alternatively set `CACHE_FILE` to an absolute path on
-an existing persistent volume. An ordinary build/container filesystem is ephemeral:
-setting a path alone does not make it persistent. With no volume the bot logs a warning.
-Existing local `cache.json` is migrated when the persistent destination is first used;
-cache already deleted by a previous rebuild cannot be recovered. Keep this file private
-and out of Git. The same Telegram bot token is needed to reuse cached file IDs.
+All cached values — search results, Telegram `file_id`s, Shazam results, user
+language, the SoundCloud `client_id` — live in **one SQLite database** (`db.py`),
+not in a JSON file. WAL journaling plus a single locked connection make it safe
+for all bot worker threads at once, and a restart/rebuild reloads everything
+from disk. On Hugging Face, **enable persistent storage mounted at `/data`**;
+the bot automatically uses `/data/musics/cache.db` (override with `DB_FILE`, or
+with the legacy `CACHE_FILE` variable — a `.json` value is mapped to a sibling
+`.db` and migrated once). With no volume the bot logs a warning and uses an
+ephemeral `cache.db` next to `app.py`. The database file is private and git-ignored;
+the same Telegram bot token is needed to reuse cached file IDs.
 
-Music search excludes tracks shorter than 50 seconds on both providers. YouTube search
-also excludes videos over 10 minutes, titles over 140 characters and common
-lesson/tutorial/podcast keywords (Uzbek, Russian and English). This is a heuristic, not
-perfect content recognition; some legitimate music may be excluded. Emoji and promotional
-round-bracket notes such as `(Official Video)` are removed from search queries,
-track/artist names, lyrics and media filenames instead of causing a song to be rejected.
-Musical descriptors such as `slowed`, `reverb`, `sped up`, `remix` and `live` are kept as
-plain text without brackets. Em dashes (`—`) become ordinary hyphens (`-`). The bot's own
-interface icons are unchanged. Direct social/video link downloads are unaffected. Only
-YouTube search keys are refreshed for the new filter; existing Telegram upload caches are preserved.
+Schema (see `db.py` for the authoritative DDL):
+
+```sql
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,   -- e.g. "tgfile2:<url>", "search7:<query>"
+    value      TEXT NOT NULL,       -- JSON-serialized value
+    created_at REAL NOT NULL        -- unix time of the last write
+);
+CREATE INDEX IF NOT EXISTS idx_kv_created ON kv(created_at);  -- retention purge
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+```
+
+TTL semantics are unchanged: a read with `ttl=None` never expires (file IDs,
+language), otherwise an entry is valid while `0 <= now - created_at < ttl`.
+Writes are batched into one transaction, unserializable values are skipped
+instead of poisoning the batch, and a background thread purges entries older
+than 30 days so the database cannot grow forever.
+
+### Reliability: retries, timeouts, answered callbacks
+
+Every Telegram API call runs with a bounded read timeout (`TG_READ_TIMEOUT`,
+default 25 s) and pyTelegramBotAPI's built-in retry loop (`RETRY_ON_ERROR`,
+3 attempts) for transient `ReadTimeout`/`ConnectionError`/5xx — the errors that
+used to flood the logs. Every `callback_query` is answered **immediately** via
+`answerCallbackQuery` (with retry), so a slow download no longer leaves the
+user's client on "query too old"; the heavy work (inline audio upload, track
+download) runs on a worker pool instead of blocking the handler. All handlers
+are wrapped in a guard that logs the error and still answers the callback.
+File uploads use `UPLOAD_TIMEOUT=180` s (the old 30 s default aborted large
+files mid-transfer, which looked like "only a loading emoji, no file").
+`run_bot` clears any stale webhook before polling (fixes the `409 Conflict:
+terminated by other getUpdates request` when two instances run) and backs off
+on `502 Bad Gateway` storms without traceback spam. Song recognition runs on a
+single long-lived asyncio loop (no more `BaseEventLoop.__del__` noise) with one
+retry around Shazam.
+
+### Music-only search and inline limits
+
+Music search excludes tracks shorter than 50 s on both providers. YouTube
+search now queries **YouTube Music** (`music.youtube.com`) first, so results are
+songs by construction, and additionally drops videos over 10 min, titles over
+140 characters and non-music content (tutorials, lectures, podcasts, vlogs,
+interviews, shorts, pranks, reactions, news, documentaries, gameplay, unboxing,
+reviews, audiobooks, full movies, episodes — Uzbek/Russian/English keywords).
+Results are ranked by a music score so `- Topic`/VEVO channels and
+"official audio/video/lyrics" titles come first. **Inline mode** (`@bot song`
+in any chat) applies a strict extra cap: only downloadable tracks up to
+**12 minutes** (`INLINE_MAX_SECONDS`) are offered, keeping inline uploads well
+under Telegram's 50 MB bot limit. Direct link downloads are not restricted by
+the search filters. The keyword filter is a heuristic, not perfect content recognition;
+some legitimate music may be excluded. Emoji and promotional round-bracket notes such as
+`(Official Video)` are removed from search queries, track/artist names, lyrics and media
+filenames instead of causing a song to be rejected. Musical descriptors such as `slowed`,
+`reverb`, `sped up`, `remix` and `live` are kept as plain text without brackets. Em dashes
+(`—`) become ordinary hyphens (`-`). The bot's own interface icons are unchanged. Direct
+social/video link downloads are unaffected. YouTube search cache keys were bumped
+(`ytsearch6:`); existing Telegram upload caches are preserved.
 
 ### YouTube and Instagram link-download requirements
 

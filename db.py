@@ -1,0 +1,206 @@
+"""Persistent SQLite storage for the Musics bot.
+
+This replaces the old JSON file cache (`cache.json`). Every value — search
+results, Telegram ``file_id``\\ s, user language, Shazam results, the SoundCloud
+``client_id`` — lives in one SQLite database with WAL journaling, so all bot
+worker threads share it safely and a restart / rebuild never loses entries.
+
+Schema
+------
+.. code-block:: sql
+
+    CREATE TABLE IF NOT EXISTS kv (
+        key        TEXT PRIMARY KEY,   -- cache key, e.g. "tgfile2:<url>"
+        value      TEXT NOT NULL,       -- JSON-serialized value
+        created_at REAL NOT NULL        -- unix time of the last write
+    );
+    CREATE INDEX IF NOT EXISTS idx_kv_created ON kv(created_at);  -- purge scan
+
+    CREATE TABLE IF NOT EXISTS meta (
+        key   TEXT PRIMARY KEY,         -- e.g. "schema_version"
+        value TEXT NOT NULL
+    );
+
+TTL semantics match the old cache exactly: a read with ``ttl=None`` never
+expires; otherwise the entry is valid while ``0 <= now - created_at < ttl``.
+A background thread purges entries older than ``max_age`` (default 30 days) so
+the database cannot grow without bound.
+"""
+
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+
+log = logging.getLogger("musics.db")
+
+SCHEMA_VERSION = 1
+DEFAULT_MAX_AGE = 30 * 24 * 60 * 60  # hard retention cap: 30 days
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kv_created ON kv(created_at);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+def read_legacy_json(path):
+    """Read the pre-SQLite cache format ``{key: {"v": value, "t": timestamp}}``.
+
+    One damaged entry must not break the whole migration, so invalid entries
+    are skipped instead of raising.
+    """
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("Cache must be an object")
+    return {
+        key: item for key, item in data.items()
+        if isinstance(item, dict) and "v" in item
+        and isinstance(item.get("t"), (int, float)) and not isinstance(item.get("t"), bool)
+    }
+
+
+class SQLiteStore:
+    """Thread-safe persistent key-value store (one connection, WAL mode)."""
+
+    def __init__(self, path, max_age=DEFAULT_MAX_AGE, purge_interval=3600):
+        self.path = os.path.abspath(path)
+        self.max_age = max_age
+        self._lock = threading.RLock()
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=10000")
+        with self._lock, self._conn:
+            self._conn.executescript(SCHEMA)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),))
+        self._stop = threading.Event()
+        self._purge_interval = purge_interval
+        self._purge_thread = threading.Thread(target=self._purge_loop, daemon=True, name="db-purge")
+        self._purge_thread.start()
+
+    # ---------- reads ----------
+
+    def get(self, key, ttl=None):
+        """Return the value for `key`, or None if missing / expired.
+
+        `ttl=None` means "never expires" (same semantics as the old JSON cache).
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value, created_at FROM kv WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        value_text, created_at = row
+        if ttl is not None and not 0 <= time.time() - created_at < ttl:
+            return None
+        try:
+            return json.loads(value_text)
+        except ValueError:
+            return None
+
+    def count(self):
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0]
+
+    # ---------- writes ----------
+
+    def set(self, key, value):
+        self.set_many({key: value})
+
+    def set_many(self, values):
+        """Persist a batch in one transaction; unserializable values are skipped
+        (and logged) instead of poisoning the whole batch."""
+        if not values:
+            return
+        now = time.time()
+        rows = []
+        for key, value in values.items():
+            try:
+                text = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError) as e:
+                log.warning("Failed to serialize cache entry %r: %s", key, e)
+                continue
+            rows.append((key, text, now))
+        if not rows:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO kv(key, value, created_at) VALUES (?, ?, ?)", rows)
+
+    def import_rows(self, rows):
+        """Insert raw (key, json_text, created_at) rows — used by the legacy migration."""
+        if not rows:
+            return 0
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO kv(key, value, created_at) VALUES (?, ?, ?)", rows)
+            return len(rows)
+
+    def delete(self, key):
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+
+    # ---------- maintenance ----------
+
+    def purge_expired(self, max_age=None):
+        """Delete entries older than `max_age` seconds; returns the number removed."""
+        cutoff = time.time() - (max_age if max_age is not None else self.max_age)
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM kv WHERE created_at < ?", (cutoff,))
+            return cur.rowcount
+
+    def _purge_loop(self):
+        while not self._stop.wait(self._purge_interval):
+            try:
+                removed = self.purge_expired()
+            except sqlite3.Error as e:
+                log.warning("cache purge failed: %s", e)
+                continue
+            if removed:
+                log.info("Purged %d cache entries older than the retention cap", removed)
+
+    def close(self):
+        self._stop.set()
+        with self._lock:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def migrate_legacy_json(path, store):
+    """One-time import of the old ``cache.json`` into SQLite. Returns the row count."""
+    try:
+        data = read_legacy_json(path)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError, TypeError) as e:
+        log.warning("Legacy cache unreadable, skipping migration: %s", e)
+        return 0
+    if not data:
+        return 0
+    now = time.time()
+    rows = []
+    for key, item in data.items():
+        try:
+            text = json.dumps(item["v"], ensure_ascii=False)
+        except (TypeError, ValueError):
+            continue  # skip unserializable legacy entries
+        rows.append((key, text, float(item["t"] if item.get("t") else now)))
+    return store.import_rows(rows)

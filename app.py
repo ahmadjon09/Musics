@@ -4,7 +4,8 @@
 * Song identification from audio / voice messages / videos (ShazamIO)
 * Video / photo / carousel downloads from links (self-hosted cobalt, yt-dlp fallback)
 * GPU audio pre-processing for identification (`@spaces.GPU`, ZeroGPU)
-* JSON file cache (search results, identifications, Telegram file_ids)
+* Persistent SQLite cache (`db.py`) — search results, identifications,
+  Telegram file_ids and settings survive restarts/rebuilds
 """
 
 # `spaces` must be imported before torch on ZeroGPU.
@@ -18,7 +19,6 @@ import html
 from http.cookiejar import MozillaCookieJar
 from http.cookies import SimpleCookie, CookieError
 import io
-import json
 import logging
 import os
 import re
@@ -31,7 +31,7 @@ import wave
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
 from PIL import Image
 
@@ -45,6 +45,7 @@ from mutagen.mp4 import MP4, MP4Cover
 from shazamio import Shazam
 from telebot import apihelper, types
 
+from db import SQLiteStore, migrate_legacy_json, read_legacy_json
 from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
 from instagram_media import InstagramMediaIE, is_instagram_post
@@ -70,9 +71,21 @@ TELEGRAM_API_URL = os.getenv("TELEGRAM_API_URL", "").strip().rstrip("/")
 BOT_USE_GPU = os.getenv("BOT_USE_GPU", "0") == "1"
 
 # /data must be a mounted persistent volume on Hugging Face Spaces.
-_LEGACY_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.json")
-CACHE_FILE = os.path.abspath(os.path.expanduser(os.getenv("CACHE_FILE", "").strip() or
-    ("/data/musics/cache.json" if os.path.isdir("/data") else _LEGACY_CACHE_FILE)))
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_LEGACY_CACHE_FILE = os.path.join(_BASE_DIR, "cache.json")  # pre-SQLite JSON cache, migrated once
+
+
+def _default_db_file():
+    env = os.getenv("DB_FILE", "").strip() or os.getenv("CACHE_FILE", "").strip()
+    if env:
+        path = os.path.abspath(os.path.expanduser(env))
+        if path.endswith(".json"):  # a legacy CACHE_FILE value -> sibling .db file
+            path = path[:-len(".json")] + ".db"
+        return path
+    return "/data/musics/cache.db" if os.path.isdir("/data") else os.path.join(_BASE_DIR, "cache.db")
+
+
+DB_FILE = _default_db_file()
 CACHE_TTL = 24 * 60 * 60  # 24 hours
 
 SAMPLE_RATE = 16000
@@ -89,8 +102,17 @@ TRACKS_PER_PAGE = 10
 MIN_TRACK_SECONDS = 50
 MAX_TRACK_SECONDS = 20 * 60
 MAX_YOUTUBE_MUSIC_SECONDS = 10 * 60
+# Inline mode is strictly capped: longer audio is dropped from @bot results,
+# because an inline upload must stay well under the 50 MB bot limit.
+INLINE_MAX_SECONDS = 12 * 60
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024  # Telegram bots can send files up to 50 MB
 MAX_GETFILE_BYTES = 20 * 1024 * 1024  # ...and download files up to 20 MB
+# Uploads of up to 50 MB can take minutes; the default 30 s API read timeout
+# used to abort them mid-transfer ("bot shows only the loading emoji").
+UPLOAD_TIMEOUT = 180
+# YouTube search: query music.youtube.com first (songs only), fall back to
+# filtered web search. Set YOUTUBE_MUSIC_SEARCH=0 to disable.
+YOUTUBE_MUSIC_SEARCH = os.getenv("YOUTUBE_MUSIC_SEARCH", "1").strip().lower() not in ("0", "false", "no")
 
 # Media downloader: your own cobalt instance (https://github.com/imputnet/cobalt), e.g.
 # https://cobalt.example.com/ — the public api.cobalt.tools does not allow other projects.
@@ -119,113 +141,73 @@ if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
     COBALT_API_URL += "/"
 
 # ==========================================
-# FILE CACHE
+# PERSISTENT CACHE — SQLite (db.py)
 # ==========================================
+# One WAL-mode database holds every cached value (search results, Telegram
+# file_ids, Shazam results, user language, the SoundCloud client_id). Unlike the
+# old in-memory dict + JSON file, entries survive restarts/rebuilds and all bot
+# worker threads share one consistent store. Schema and indexes: see db.py.
 
-_cache_lock = threading.Lock()
-_cache_write_lock = threading.Lock()
+store = SQLiteStore(DB_FILE)
 
 
 def _read_cache(path):
-    """Read valid entries; one damaged entry must not break every cache lookup."""
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        raise ValueError("Cache must be an object")
-    return {
-        key: item for key, item in data.items()
-        if isinstance(item, dict) and "v" in item
-        and isinstance(item.get("t"), (int, float)) and not isinstance(item.get("t"), bool)
-    }
+    """Read the legacy JSON cache format ({key: {"v": ..., "t": ...}}); migration only."""
+    return read_legacy_json(path)
 
 
-try:
-    load_path = CACHE_FILE if os.path.exists(CACHE_FILE) else _LEGACY_CACHE_FILE
-    _cache = _read_cache(load_path)
-    log.info("📦 Loaded %d cache entries", len(_cache))
-except FileNotFoundError:
-    _cache = {}
-except (OSError, ValueError, TypeError) as e:
-    _cache = {}
-    log.warning("Failed to read cache; starting empty: %s", e)
-
-
-def _save_cache():
-    """Serialize under the read lock, but never block cache reads during disk I/O."""
-    with _cache_write_lock:
-        with _cache_lock:
-            payload = json.dumps(_cache, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        directory = os.path.dirname(CACHE_FILE)
-        os.makedirs(directory, exist_ok=True)
-        tmp = None
-        try:
-            # A unique same-directory file is atomic and cannot collide with another writer.
-            with tempfile.NamedTemporaryFile(mode="wb", dir=directory, prefix=".cache-",
-                                             suffix=".tmp", delete=False) as f:
-                tmp = f.name
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, CACHE_FILE)
-        finally:
-            if tmp:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
+# One-time migration of the old JSON cache into SQLite (only into an empty DB,
+# so a restart never re-imports stale entries over fresh ones).
+if store.count() == 0:
+    for legacy in (os.getenv("CACHE_FILE", "").strip(), _LEGACY_CACHE_FILE):
+        if legacy and legacy.endswith(".json") and os.path.exists(legacy):
+            migrated = migrate_legacy_json(legacy, store)
+            if migrated:
+                log.info("📦 Migrated %d legacy JSON cache entries into SQLite", migrated)
+            break
+if DB_FILE == os.path.join(_BASE_DIR, "cache.db"):
+    log.warning("Cache uses ephemeral app storage; mount persistent storage and set DB_FILE to survive rebuilds")
+else:
+    log.info("📦 SQLite cache at %s (%d entries)", DB_FILE, store.count())
 
 
 def cache_get(key, ttl=CACHE_TTL):
-    with _cache_lock:
-        item = _cache.get(key)
-        if not isinstance(item, dict) or "v" not in item:
-            return None
-        timestamp = item.get("t")
-        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
-            return None
-        if ttl is not None and not 0 <= time.time() - timestamp < ttl:
-            return None
-        return item["v"]
+    """ttl=None -> the entry never expires (file_ids, language); otherwise the
+    entry is valid while 0 <= now - created_at < ttl."""
+    return store.get(key, ttl=ttl)
 
 
 def cache_set_many(values):
-    """Persist a batch with one disk write instead of one full-file write per item."""
-    if not values:
-        return
-    try:
-        # Reject a non-JSON value before it can poison all later in-memory saves.
-        json.dumps(values, ensure_ascii=False)
-    except (TypeError, ValueError) as e:
-        log.warning("Failed to serialize cache update: %s", e)
-        return
-    now = time.time()
-    with _cache_lock:
-        for key, value in values.items():
-            _cache[key] = {"v": value, "t": now}
-    # Save before returning: rebuilds/stops can kill a daemon's pending writes.
-    try:
-        _save_cache()
-    except (OSError, TypeError, ValueError) as e:
-        log.warning("Failed to save cache: %s", e)
+    """Persist a batch in one SQLite transaction (one write per batch, not per item)."""
+    store.set_many(values)
 
 
 def cache_set(key, value):
-    cache_set_many({key: value})
-
-
-# Migrate the old local cache when a persistent volume is first configured.
-if _cache and not os.path.exists(CACHE_FILE):
-    try:
-        _save_cache()
-    except OSError as e:
-        log.warning("Failed to migrate cache: %s", e)
-if CACHE_FILE == _LEGACY_CACHE_FILE:
-    log.warning("Cache uses ephemeral app storage; mount persistent storage and set CACHE_FILE to survive rebuilds")
+    store.set_many({key: value})
 
 
 def cache_size():
-    with _cache_lock:
-        return len(_cache)
+    return store.count()
+
+
+# ---------- generic retry with backoff ----------
+
+def with_retry(func, attempts=3, base_delay=0.5, retry_exceptions=(requests.RequestException,), log_ctx=""):
+    """Run func() with exponential backoff on transient errors; re-raise the last
+    error after the final attempt. Used for Telegram API calls and Shazam so a
+    single read timeout never surfaces as an unhandled handler error."""
+    delay = base_delay
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            return func()
+        except retry_exceptions as e:
+            if attempt >= max(1, attempts):
+                raise
+            log.info("%s failed (%s); retrying in %.1fs (%d/%d)",
+                     log_ctx or getattr(func, "__name__", "call"), type(e).__name__, delay, attempt, attempts)
+            time.sleep(delay)
+            delay *= 2
+    return None  # pragma: no cover - unreachable
 
 
 # ==========================================
@@ -718,19 +700,66 @@ def search_soundcloud(query, limit=SEARCH_LIMIT):
     return remember_tracks(tracks)
 
 
+# Non-music content that must never appear in music search results:
+# tutorials/lectures/podcasts/vlogs/interviews in uz/ru/en, plus shorts, pranks,
+# reactions, news, documentaries, gameplay, audiobooks, full movies, episodes...
+NON_MUSIC_RE = re.compile(
+    r"(?i)(?<!\w)(?:tutorials?|lessons?|lectures?|podcasts?|interviews?|vlogs?|"
+    r"webinars?|courses?|dars(?:lar|lik)?|saboq|maruza|ma['’]?ruza|"
+    r"урок\w*|лекци\w*|подкаст\w*|интервью|обучени\w*|"
+    r"shorts?|prank|reaction|news|новост\w*|документал\w*|documentar\w*|"
+    r"gameplay|let'?s\s*play|walkthrough|unboxing|review|обзор\w*|разбор|"
+    r"прохождение|мультфильм|multfilm|full\s+movie|полнометраж\w*|audiobook|"
+    r"аудиокниг\w*|asmr|episode|выпуск\s*\d+|серия|seriya)(?!\w)")
+
+# Strong evidence that a YouTube entry is an official music release.
+MUSIC_HINT_RE = re.compile(
+    r"(?i)(official\s+(?:music\s+)?video|official\s+audio|music\s+video|"
+    r"lyric(?:s)?\s+video|lyrics?|\(audio\)|\[audio\]|audio\s+only)")
+
+
 def is_music_video(title, duration):
-    """Conservative search-only heuristic; direct video links are not restricted."""
+    """Search-only filter: keep audio-length tracks and drop non-music videos.
+    Direct video links are not restricted by this."""
     if not MIN_TRACK_SECONDS <= duration <= MAX_YOUTUBE_MUSIC_SECONDS:
         return False
     title = strip_emojis(title)
     if not title or len(title) > 140:
         return False
     # Emoji are stripped from the displayed title, not a reason to hide a song.
-    return not re.search(
-        r"(?i)(?<!\w)(?:tutorials?|lessons?|lectures?|podcasts?|interviews?|vlogs?|"
-        r"webinars?|courses?|dars(?:lar|lik)?|saboq|maruza|ma['’]?ruza|"
-        r"урок\w*|лекци\w*|подкаст\w*|интервью|обучени\w*|"
-        r"shorts?|prank|reaction)(?!\w)", title)
+    return not NON_MUSIC_RE.search(title)
+
+
+def music_score(entry, raw_title):
+    """Rank YouTube entries so official music releases surface first.
+
+    Topic/VEVO auto-generated channels (+3), official-audio/video/lyrics titles
+    (+2), music metadata such as album/artists (+1) or the Music category (+1).
+    Shorts URLs are pushed down (-2). Used for a stable sort, so equal scores
+    keep the provider's original relevance order.
+    """
+    channel = (entry.get("channel") or entry.get("uploader") or "")
+    channel_l = channel.lower()
+    score = 0
+    if channel_l.endswith("- topic") or "vevo" in channel_l:
+        score += 3
+    if MUSIC_HINT_RE.search(raw_title or ""):
+        score += 2
+    if entry.get("album") or entry.get("artists"):
+        score += 1
+    categories = entry.get("categories") or []
+    if any(str(c).lower() == "music" for c in categories if c is not None):
+        score += 1
+    if "shorts" in str(entry.get("original_url") or entry.get("url") or ""):
+        score -= 2
+    return score
+
+
+def inline_eligible(track):
+    """Strict inline-mode filter: only downloadable tracks within the inline
+    length cap (default 12 min) may appear in @bot inline results."""
+    return (MIN_TRACK_SECONDS <= track.get("duration", 0) <= INLINE_MAX_SECONDS
+            and is_downloadable(track))
 
 
 def youtube_track_from_entry(entry):
@@ -748,7 +777,8 @@ def youtube_track_from_entry(entry):
         return None
     if entry.get("availability") in ("private", "premium_only", "subscriber_only"):
         return None
-    raw_title = strip_emojis(entry.get("track") or entry.get("title"))
+    raw_entry_title = entry.get("track") or entry.get("title") or ""
+    raw_title = strip_emojis(raw_entry_title)
     if not is_music_video(raw_title, duration):
         return None
     artist = entry.get("artist")
@@ -762,6 +792,7 @@ def youtube_track_from_entry(entry):
         "title": title, "artist": artist, "duration": duration,
         "cover": entry.get("thumbnail") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
         "url": f"https://www.youtube.com/watch?v={video_id}",
+        "music_score": music_score(entry, raw_entry_title),
     }
 
 
@@ -774,7 +805,7 @@ def _search_youtube(query, limit):
     query = strip_emojis(query)
     if not query or limit <= 0:
         return []
-    key = f"ytsearch5:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
+    key = f"ytsearch6:{youtube_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
     cached = cache_get(key, ttl=SEARCH_CACHE_TTL)
     if cached is not None:
         return [track for track in cached if is_downloadable(track)][:limit]
@@ -792,27 +823,45 @@ def _search_youtube(query, limit):
             opts.update({"proxy": proxy, "socket_timeout": 4})
             if proxy:
                 opts["logger"] = _YTDLP_PROXY_LOGGER
+        # YouTube Music search first (songs only), plain web search as fallback;
+        # both go through the same non-music keyword + duration filter.
+        queries = []
+        if YOUTUBE_MUSIC_SEARCH:
+            queries.append(f"https://music.youtube.com/search?q={quote_plus(query)}")
+        queries.append(f"ytsearch{search_size}:{query}")
+        tracks, seen, last_error = [], set(), None
         with ytdlp_options_for_url(url, opts) as options:
             with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(f"ytsearch{search_size}:{query}", download=False,
-                                        process=False) or {}
-                entries = info.get("entries") or ()
-                tracks, seen = [], set()
-                try:
-                    for entry in entries:
-                        track = youtube_track_from_entry(entry)
-                        if track and track["id"] not in seen and is_downloadable(track):
-                            seen.add(track["id"])
-                            tracks.append(track)
-                            if len(tracks) >= limit:
-                                break
-                finally:
-                    # A lazy search generator may otherwise fetch continuation pages
-                    # after enough usable results have already been found.
-                    close = getattr(entries, "close", None)
-                    if close:
-                        close()
-                return tracks
+                for search_url in queries:
+                    try:
+                        info = ydl.extract_info(search_url, download=False, process=False) or {}
+                    except Exception as e:
+                        last_error = e
+                        log.info("YouTube search source failed (%s)", type(e).__name__)
+                        continue
+                    entries = info.get("entries") or ()
+                    try:
+                        for entry in entries:
+                            track = youtube_track_from_entry(entry)
+                            if track and track["id"] not in seen and is_downloadable(track):
+                                seen.add(track["id"])
+                                tracks.append(track)
+                                if len(tracks) >= limit:
+                                    break
+                    finally:
+                        # A lazy search generator may otherwise fetch continuation pages
+                        # after enough usable results have already been found.
+                        close = getattr(entries, "close", None)
+                        if close:
+                            close()
+                    if len(tracks) >= limit:
+                        break
+        if not tracks and last_error is not None:
+            raise last_error
+        # Stable sort: official music releases (Topic/VEVO/official audio) first,
+        # the provider's relevance order is kept within equal scores.
+        tracks.sort(key=lambda tr: -tr.get("music_score", 0))
+        return tracks
 
     tracks = _with_youtube_proxy(url, search_once)
     cache_set(key, tracks)
@@ -1142,6 +1191,10 @@ def tag_audio(data, ext, track, cover):
 
 
 # ---------- track registry, related tracks, lyrics ----------
+
+_tracks = OrderedDict()  # source-specific id -> track (for inline mode, deep links, "Similar")
+_tracks_lock = threading.Lock()
+
 
 _tracks = OrderedDict()  # source-specific id -> track (for inline mode, deep links, "Similar")
 _tracks_lock = threading.Lock()
@@ -1696,23 +1749,122 @@ def to_wav_bytes(samples):
     return buf.getvalue()
 
 
+class _AsyncRunner:
+    """One asyncio event loop in a daemon thread.
+
+    Creating a fresh loop per recognition (asyncio.run) left unclosed loops
+    behind, which is what produced the repeated
+    "Exception ignored in BaseEventLoop.__del__: Invalid file descriptor"
+    noise in the logs. A single long-lived loop also avoids the per-call
+    loop setup cost.
+    """
+
+    def __init__(self):
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="shazam-loop", daemon=True)
+        self._thread.start()
+        self._ready.wait(5)
+
+    def _run(self):
+        asyncio.set_event_loop(self._loop)
+        self._ready.set()
+        self._loop.run_forever()
+
+    def run(self, coro, timeout=90):
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=timeout)
+
+    def close(self):
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=2)
+
+
+_ASYNC = _AsyncRunner()
+
+
 async def _shazam(wav):
     async with Shazam() as shazam:
         return await shazam.recognize(wav)
 
 
+def _shazam_recognize(wav):
+    """Recognize on the shared loop, with one retry (Shazam occasionally times out)."""
+    return with_retry(lambda: _ASYNC.run(_shazam(wav), timeout=90),
+                      attempts=2, base_delay=1.0, retry_exceptions=(Exception,),
+                      log_ctx="shazam recognize")
+
+
+MUSICBRAINZ_HEADERS = {"User-Agent": "Musics Telegram bot (https://github.com/ahmadjon09/Musics); contact: none"}
+
+
+def isrc_lookup(isrc):
+    """Resolve an ISRC to (artist, title) via the free MusicBrainz API (no key)."""
+    if not isrc:
+        return None
+    try:
+        r = web.get("https://musicbrainz.org/ws/2/recording/",
+                    params={"query": f"isrc:{isrc}", "fmt": "json", "limit": 3},
+                    headers=MUSICBRAINZ_HEADERS, timeout=(8, 15))
+        if not r.ok:
+            return None
+        for recording in r.json().get("recordings") or []:
+            title = recording.get("title")
+            credit = (recording.get("artist-credit") or [{}])[0]
+            artist = credit.get("name") if isinstance(credit, dict) else None
+            if title and artist:
+                return strip_emojis(artist), strip_emojis(title)
+    except Exception as e:
+        log.info("ISRC lookup failed (%s)", type(e).__name__)
+    return None
+
+
+def recognition_queries(result):
+    """Ordered fallback search queries built from Shazam metadata (Artist, Title, ISRC)."""
+    queries = []
+    artist, title = result.get("artist") or "", result.get("title") or ""
+    if artist and title:
+        queries.append(f"{artist} {title}")
+    if title:
+        queries.append(title)
+    hit = isrc_lookup(result.get("isrc"))
+    if hit:
+        queries.append(f"{hit[0]} {hit[1]}")
+    if artist:
+        queries.append(artist)  # last resort: search by artist name alone
+    seen = set()
+    return [q for q in queries if q and not (q.lower() in seen or seen.add(q.lower()))]
+
+
+def search_by_recognition(result, limit=15):
+    """Fallback chain: try each metadata query until one yields downloadable
+    tracks. Returns (query, tracks); (None, []) if every query fails — this is
+    what fixes 'Shazam found the song but no file could be found afterwards'."""
+    for query in recognition_queries(result):
+        try:
+            tracks = search_tracks(query, limit=limit)
+        except Exception as e:
+            log.info("recognition search %r failed (%s)", query, type(e).__name__)
+            continue
+        if tracks:
+            return query, tracks
+    return None, []
+
+
 def identify(path, use_gpu=True):
-    """Return {"title", "artist", "url", "cover"} or None if nothing matched."""
+    """Return {"title", "artist", "url", "cover", "isrc", ...} or None if nothing matched."""
     samples = decode_audio(path)
     if samples.size < SAMPLE_RATE * 2:
         raise ValueError("Audio is too short (need at least 2 seconds).")
     samples = enhance(samples, use_gpu)
-    result = asyncio.run(_shazam(to_wav_bytes(samples)))
+    result = _shazam_recognize(to_wav_bytes(samples))
     track = result.get("track")
     if not track:
         return None
     meta = {m.get("title"): m.get("text") for sec in track.get("sections") or []
             for m in sec.get("metadata") or [] if m.get("title")}
+    isrc = track.get("isrc") or meta.get("ISRC") or None
+    if isinstance(isrc, str):
+        isrc = isrc.strip() or None
     return {
         "title": strip_emojis(track.get("title")) or "Unknown title",
         "artist": strip_emojis(track.get("subtitle")) or "Unknown artist",
@@ -1721,6 +1873,7 @@ def identify(path, use_gpu=True):
         "album": strip_emojis(meta.get("Album")) or None,
         "released": strip_emojis(meta.get("Released")) or None,
         "genre": strip_emojis((track.get("genres") or {}).get("primary")) or None,
+        "isrc": isrc,
     }
 
 
@@ -1746,6 +1899,59 @@ bot = (telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16, exception_h
        if BOT_TOKEN else None)
 bot_status = "⚠️ `BOT_TOKEN` secret is not set — Telegram bot is disabled."
 BOT_USERNAME = ""
+
+# --- Telegram API resilience -------------------------------------------------
+# The old defaults (30 s read timeout, RETRY_ON_ERROR=False) are exactly what
+# produced the repeated "ReadTimeout ... api.telegram.org" handler errors in the
+# logs: every answerCallbackQuery/answerInlineQuery that exceeded 30 s crashed
+# its worker thread and left the user's client on "query too old". Tighten the
+# timeouts and switch on pyTelegramBotAPI's built-in retry loop (engine 1 retries
+# on HTTPError/ConnectionError/Timeout, which covers ReadTimeout). Long polling
+# keeps its own longer timeout via the long_polling_timeout parameter.
+apihelper.READ_TIMEOUT = int(os.getenv("TG_READ_TIMEOUT", "25"))
+apihelper.CONNECT_TIMEOUT = 10
+apihelper.RETRY_ON_ERROR = True
+apihelper.RETRY_ENGINE = 1
+apihelper.MAX_RETRIES = 3
+apihelper.RETRY_TIMEOUT = 1
+
+
+def safe_answer_callback(call, text=None, show_alert=False):
+    """Always attempt answerCallbackQuery (with retry), never raise: an unanswered
+    query shows 'query too old' in the user's client and used to spam the logs."""
+    if bot is None or call is None:
+        return
+    try:
+        with_retry(lambda: bot.answer_callback_query(call.id, text, show_alert=show_alert),
+                   attempts=3, log_ctx="answerCallbackQuery")
+    except Exception as e:
+        log.info("answerCallbackQuery gave up (%s)", type(e).__name__)
+
+
+def safe_answer_inline(query, results, **kwargs):
+    """answerInlineQuery with retry — the inline handler hit read timeouts here."""
+    if bot is None or query is None:
+        return
+    try:
+        with_retry(lambda: bot.answer_inline_query(query.id, results, **kwargs),
+                   attempts=3, log_ctx="answerInlineQuery")
+    except Exception as e:
+        log.info("answerInlineQuery gave up (%s)", type(e).__name__)
+
+
+def guarded(handler):
+    """Wrap a handler so no exception ever escapes into the worker thread pool;
+    a failed callback query is still answered so the client stops loading."""
+    @functools.wraps(handler)
+    def wrapper(update):
+        try:
+            return handler(update)
+        except Exception:
+            log.exception("handler error")
+            if isinstance(update, types.CallbackQuery):
+                safe_answer_callback(update)
+            return None
+    return wrapper
 
 # Telegram message effects (private chats only)
 EFFECT_FIRE = "5104841245755180586"
@@ -2039,11 +2245,17 @@ def upload_track(track, chat_id, reply_markup=None, disable_notification=False):
         raise RuntimeError("File is larger than 50 MB")
     audio = io.BytesIO(data)  # straight from RAM to Telegram, no disk
     audio.name = safe_filename(f"{track['artist']} - {track['title']}") + "." + ext
-    msg = bot.send_audio(
-        chat_id, audio, title=track["title"], performer=track["artist"],
-        duration=track["duration"] or None, thumbnail=thumb, caption=audio_caption(track),
-        reply_markup=reply_markup, disable_notification=disable_notification,
-    )
+    def _send():
+        audio.seek(0)  # a timed-out attempt leaves the stream at EOF; rewind before retrying
+        return bot.send_audio(
+            chat_id, audio, title=track["title"], performer=track["artist"],
+            duration=track["duration"] or None, thumbnail=thumb, caption=audio_caption(track),
+            reply_markup=reply_markup, disable_notification=disable_notification,
+            timeout=UPLOAD_TIMEOUT)  # a 50 MB upload must not hit the 30 s default read timeout
+    msg = with_retry(_send, attempts=2, log_ctx="send_audio")
+    if msg.audio:
+        cache_set("tgfile2:" + track["url"], msg.audio.file_id)
+    return msg
     if msg.audio:
         cache_set("tgfile2:" + track["url"], msg.audio.file_id)
     return msg
@@ -2055,10 +2267,12 @@ def send_track(chat_id, track):
     cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
     if cached_id:
         try:
-            bot.send_audio(chat_id, cached_id, caption=audio_caption(track), reply_markup=kb)
+            bot.send_audio(chat_id, cached_id, caption=audio_caption(track), reply_markup=kb,
+                           timeout=UPLOAD_TIMEOUT)
             return "ok"
         except Exception:
             log.info("cached file_id expired, downloading again")
+            store.delete("tgfile2:" + track["url"])  # drop the stale id; the re-upload stores a fresh one
 
     started = time.monotonic()
     try:
@@ -2105,9 +2319,13 @@ def fill_inline_message(track_id, inline_message_id, user_id):
     try:
         track = get_track(track_id)
         file_id = file_id_for_inline(track, user_id)
-        bot.edit_message_media(
-            types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
-            inline_message_id=inline_message_id, reply_markup=audio_keyboard(track, inline=True))
+        # One retry: a transient API read timeout used to leave the inline
+        # placeholder stuck on the "▶ Load audio" button forever.
+        with_retry(
+            lambda: bot.edit_message_media(
+                types.InputMediaAudio(file_id, caption=audio_caption(track), parse_mode="HTML"),
+                inline_message_id=inline_message_id, reply_markup=audio_keyboard(track, inline=True)),
+            attempts=2, base_delay=1.0, log_ctx="edit_message_media")
     except Exception as e:
         log.warning("inline upload failed: %s", e)
         if isinstance(e, ProtectedTrackError):
@@ -2181,7 +2399,11 @@ def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
             with_effect(bot.send_message, chat_id, card, reply_parameters=reply, effect=EFFECT_FIRE)
     except Exception:
         bot.send_message(chat_id, card)
-    send_search(chat_id, f"{cached['artist']} {cached['title']}",
+    # Fallback chain over Artist+Title / Title / ISRC (MusicBrainz): the first
+    # query that actually yields a downloadable file wins.
+    query, _tracks = search_by_recognition(cached)
+    query = query or f"{cached['artist']} {cached['title']}"
+    send_search(chat_id, query,
                 header=f"🎧 <b>{esc(cached['title'])}</b> — {esc(cached['artist'])}")
 
 
@@ -2201,8 +2423,8 @@ def handle_identify(message, file_id, file_unique_id, file_size):
 
 
 # ---------- media downloader (links) ----------
+# UPLOAD_TIMEOUT is defined in CONFIG above (shared with upload_track).
 
-UPLOAD_TIMEOUT = 180
 MEDIA_TTL = 7 * 24 * 60 * 60
 
 
@@ -2432,6 +2654,7 @@ if bot:
 
     @bot.message_handler(commands=["start"])
     @localized
+    @guarded
     def cmd_start(message):
         payload = message.text.partition(" ")[2].strip()
         chat_id = message.chat.id
@@ -2453,17 +2676,20 @@ if bot:
 
     @bot.message_handler(commands=["lang", "language"])
     @localized
+    @guarded
     def cmd_lang(message):
         send_language_picker(message.chat.id, message.from_user)
 
     @bot.message_handler(commands=["help"])
     @localized
+    @guarded
     def cmd_help(message):
         bot.send_message(message.chat.id, help_text(), reply_markup=help_keyboard(),
                          link_preview_options=NO_PREVIEW)
 
     @bot.message_handler(commands=["search"])
     @localized
+    @guarded
     def cmd_search(message):
         query = message.text.partition(" ")[2].strip()
         if not query:
@@ -2473,6 +2699,7 @@ if bot:
 
     @bot.message_handler(commands=["lyrics"])
     @localized
+    @guarded
     def cmd_lyrics(message):
         query = message.text.partition(" ")[2].strip()
         replied = message.reply_to_message
@@ -2487,11 +2714,13 @@ if bot:
 
     @bot.message_handler(commands=["cache"])
     @localized
+    @guarded
     def cmd_cache(message):
         bot.send_message(message.chat.id, t("cache_entries", n=cache_size()))
 
     @bot.message_handler(content_types=["audio", "voice", "video_note", "video"])
     @localized
+    @guarded
     def on_audio(message):
         media = message.audio or message.voice or message.video_note or message.video
         handle_identify(message, media.file_id, media.file_unique_id, media.file_size)
@@ -2501,12 +2730,14 @@ if bot:
         func=lambda m: (m.document.mime_type or "").startswith(("audio/", "video/")),
     )
     @localized
+    @guarded
     def on_document(message):
         d = message.document
         handle_identify(message, d.file_id, d.file_unique_id, d.file_size)
 
     @bot.message_handler(content_types=["text"])
     @localized
+    @guarded
     def on_text(message):
         if message.text.startswith("/"):
             bot.reply_to(message, t("unknown_command"))
@@ -2523,72 +2754,91 @@ if bot:
 
     @bot.inline_handler(func=lambda q: True)
     @localized
+    @guarded
     def on_inline(query):
         text = query.query.strip()
         if len(text) < 2:
-            bot.answer_inline_query(query.id, [], cache_time=5, button=types.InlineQueryResultsButton(
+            safe_answer_inline(query, [], cache_time=5, button=types.InlineQueryResultsButton(
                 t("inline_hint"), start_parameter="inline"))
             return
         try:
             tracks = search_tracks(text, limit=20)
-        except Exception:
-            log.exception("inline search failed")
-            bot.answer_inline_query(query.id, [], cache_time=5)
+        except Exception as e:
+            log.warning("inline search failed (%s)", type(e).__name__)
+            safe_answer_inline(query, [], cache_time=5)
             return
+        # Strict inline filter: only downloadable tracks within the inline
+        # length cap (INLINE_MAX_SECONDS, default 12 min) may be offered.
+        tracks = [tr for tr in tracks if inline_eligible(tr)]
         results = []
         for tr in tracks:
-            file_id = cache_get("tgfile2:" + tr["url"], ttl=None)
-            if file_id:  # already uploaded once -> instant
-                results.append(types.InlineQueryResultCachedAudio(
-                    id=f"c{tr['id']}", audio_file_id=file_id, caption=audio_caption(tr), parse_mode="HTML",
-                    reply_markup=audio_keyboard(tr, inline=True)))
-            else:
-                loading = types.InlineKeyboardMarkup()
-                loading.row(types.InlineKeyboardButton(t("btn_load_audio"), callback_data=f"il:{tr['id']}"))
-                results.append(types.InlineQueryResultArticle(
-                    id=f"t{tr['id']}", title=tr["title"],
-                    description=(f"{shorten(tr['artist'], 180)} · {format_duration(tr['duration'])}"
-                                 + (" · YouTube" if tr.get("source") == "youtube" else "")),
-                    thumbnail_url=(tr.get("cover") or "").replace("-t500x500.", "-t300x300.") or None,
-                    input_message_content=types.InputTextMessageContent(
-                        f"🎧 <b>{esc(tr['title'])}</b> — {esc(tr['artist'])}", parse_mode="HTML"),
-                    reply_markup=loading))
+            try:
+                file_id = cache_get("tgfile2:" + tr["url"], ttl=None)
+                if file_id:  # already uploaded once -> instant
+                    results.append(types.InlineQueryResultCachedAudio(
+                        id=f"c{tr['id']}", audio_file_id=file_id, caption=audio_caption(tr), parse_mode="HTML",
+                        reply_markup=audio_keyboard(tr, inline=True)))
+                else:
+                    loading = types.InlineKeyboardMarkup()
+                    loading.row(types.InlineKeyboardButton(t("btn_load_audio"), callback_data=f"il:{tr['id']}"))
+                    results.append(types.InlineQueryResultArticle(
+                        id=f"t{tr['id']}", title=tr["title"],
+                        description=(f"{shorten(tr['artist'], 180)} · {format_duration(tr['duration'])}"
+                                     + (" · YouTube" if tr.get("source") == "youtube" else "")),
+                        thumbnail_url=(tr.get("cover") or "").replace("-t500x500.", "-t300x300.") or None,
+                        input_message_content=types.InputTextMessageContent(
+                            f"🎧 <b>{esc(tr['title'])}</b> — {esc(tr['artist'])}", parse_mode="HTML"),
+                        reply_markup=loading))
+            except Exception as e:  # one malformed result must not kill the whole answer
+                log.info("inline result skipped (%s)", type(e).__name__)
         # is_personal: buttons are in the user's language, so don't share the cache between users
-        bot.answer_inline_query(query.id, results, cache_time=60, is_personal=True,
-                                button=types.InlineQueryResultsButton(t("inline_open_bot"), start_parameter="inline"))
+        safe_answer_inline(query, results, cache_time=60, is_personal=True,
+                           button=types.InlineQueryResultsButton(t("inline_open_bot"), start_parameter="inline"))
 
     @bot.chosen_inline_handler(func=lambda r: True)
     @localized
+    @guarded
     def on_inline_chosen(result):
         """Auto-replace the placeholder with the audio. Only arrives if /setinlinefeedback is on;
         otherwise the "▶ Load audio" button on the placeholder does the same job."""
         log.info("chosen inline result %s", result.result_id)
         if result.result_id.startswith("t") and result.inline_message_id:
-            fill_inline_message(result.result_id[1:], result.inline_message_id, result.from_user.id)
+            # Off the handler thread: the download+upload can take a minute, and
+            # blocking here would delay every other update in this worker.
+            SIDE_POOL.submit(fill_inline_message, result.result_id[1:], result.inline_message_id,
+                             result.from_user.id)
 
     # ----- buttons -----
 
     @bot.callback_query_handler(func=lambda c: True)
     @localized
+    @guarded
     def on_callback(call):
         kind, _, value = (call.data or "").partition(":")
+        # Answer EVERY callback immediately (with retry): the download below can
+        # take a minute, and answering only afterwards is what caused the
+        # "query too old" / read-timeout errors in the logs.
+        if kind in ("il", "dl", "fm", "ma"):
+            safe_answer_callback(call, t("loading"))
+        elif kind == "sim":
+            safe_answer_callback(call, t("loading"))
+        else:
+            safe_answer_callback(call)
         if kind == "il" and call.inline_message_id:
-            bot.answer_callback_query(call.id, t("loading"))
-            fill_inline_message(value, call.inline_message_id, call.from_user.id)
+            # Off the handler thread so the worker stays free for other updates.
+            SIDE_POOL.submit(fill_inline_message, value, call.inline_message_id, call.from_user.id)
             return
         if kind == "noop" or call.message is None:
-            bot.answer_callback_query(call.id)
             return
         chat_id, message_id = call.message.chat.id, call.message.message_id
 
         if kind == "langmenu":
-            bot.answer_callback_query(call.id)
             send_language_picker(chat_id, call.from_user)
             return
         if kind == "lang" and value in LANGS:
             cache_set(f"lang:{call.from_user.id}", value)
             set_lang(value)
-            bot.answer_callback_query(call.id, t("lang_set"))
+            safe_answer_callback(call, t("lang_set"))
             try:
                 bot.edit_message_text(t("lang_set"), chat_id, message_id)
             except apihelper.ApiTelegramException:
@@ -2598,27 +2848,23 @@ if bot:
             return
 
         if kind == "ly":
-            bot.answer_callback_query(call.id)
             audio = call.message.audio
             if audio:
                 send_lyrics(chat_id, audio.performer or "", audio.title or "", reply_to=message_id)
             return
         if kind == "sim":
-            bot.answer_callback_query(call.id)
             send_similar(chat_id, value)
             return
         if kind == "fm":
-            bot.answer_callback_query(call.id, t("listening"))
             find_music_in_post(call.message, value)
             return
         if kind == "ma":
-            bot.answer_callback_query(call.id)
             send_post_audio(call.message, value)
             return
 
         session = _recall(chat_id, message_id)
         if session is None:
-            bot.answer_callback_query(call.id, t("results_expired"))
+            safe_answer_callback(call, t("results_expired"), show_alert=True)
             return
         tracks, header = session["tracks"], session["header"]
 
@@ -2634,12 +2880,14 @@ if bot:
                     raise
 
         if kind == "pg":
-            bot.answer_callback_query(call.id)
             redraw(int(value))
         elif kind == "dl":
-            idx = int(value)
+            try:
+                idx = int(value)
+            except ValueError:
+                return
             if not 0 <= idx < len(tracks):
-                bot.answer_callback_query(call.id, t("unknown_track"))
+                safe_answer_callback(call, t("unknown_track"), show_alert=True)
                 return
             track = tracks[idx]
             status = send_track(chat_id, track)
@@ -2648,21 +2896,18 @@ if bot:
                 if track in tracks:
                     tracks.remove(track)
                 redraw(idx // TRACKS_PER_PAGE + 1)
-                answer = t("protected_removed")
-            else:
-                answer = None
-            try:
-                bot.answer_callback_query(call.id, answer, show_alert=bool(answer))
-            except apihelper.ApiTelegramException:
-                pass  # query too old (very long download)
-        else:
-            bot.answer_callback_query(call.id)
+                safe_answer_callback(call, t("protected_removed"), show_alert=True)
 
 
 def run_bot():
     global bot_status, BOT_USERNAME
     while True:
         try:
+            # Drop any webhook left by a previous deployment, otherwise
+            # getUpdates answers 409 Conflict ("terminated by other getUpdates
+            # request; make sure that only one bot instance is running").
+            with_retry(lambda: bot.delete_webhook(drop_pending_updates=True),
+                       attempts=2, log_ctx="deleteWebhook")
             me = bot.get_me()
             BOT_USERNAME = me.username
             bot_status = f"✅ Telegram bot **@{me.username}** is running."
@@ -2671,6 +2916,20 @@ def run_bot():
             bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True,
                                  allowed_updates=["message", "callback_query", "inline_query",
                                                   "chosen_inline_result"])
+        except apihelper.ApiTelegramException as e:
+            error_code = (getattr(e, "result_json", None) or {}).get("error_code")
+            if error_code == 409:
+                # Another instance (old Space replica, second process) is polling.
+                log.warning("Telegram 409 Conflict: another getUpdates instance is running; retrying in 60 s")
+                time.sleep(60)
+                continue
+            # 502 Bad Gateway storms from api.telegram.org: log concisely, no
+            # traceback spam, and retry with backoff.
+            hint = "" if TELEGRAM_API_URL else " Hugging Face blocks api.telegram.org — set the `TELEGRAM_API_URL` secret (see README)."
+            bot_status = f"❌ Cannot reach Telegram: `{e}`.{hint}"
+            log.warning("Telegram API error %s: %s; retrying", error_code, e)
+        except requests.RequestException as e:
+            log.warning("Telegram connection failed (%s); retrying in 15 s", type(e).__name__)
         except Exception as e:
             hint = "" if TELEGRAM_API_URL else " Hugging Face blocks api.telegram.org — set the `TELEGRAM_API_URL` secret (see README)."
             bot_status = f"❌ Cannot reach Telegram: `{e}`.{hint}"

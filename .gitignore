@@ -21,10 +21,13 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Runtime cache
+# Runtime cache (SQLite database + WAL side files; legacy JSON kept for one-time migration)
 cache.json
 cache.json.tmp
 .cache-*.tmp
+cache.db
+cache.db-wal
+cache.db-shm
 
 # Browser session cookies are secrets
 cookie.txt
