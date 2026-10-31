@@ -18,7 +18,7 @@ from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
 from instagram_media import InstagramMediaIE, is_instagram_post
 
@@ -35,16 +35,25 @@ FUNCTIONS = {
     'track_from_api', 'ProtectedTrackError', 'soundcloud_cookie_scope', 'youtube_cookie_scope',
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
-    'is_music_video', 'youtube_track_from_entry', '_youtube_options', '_search_youtube', '_merge_search_results',
+    'is_music_video', 'music_score', 'youtube_track_from_entry', 'inline_eligible', '_youtube_options',
+    '_search_youtube', '_merge_search_results',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
     '_download_audio_ytdlp_once', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
     'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_media_ytdlp_once',
     '_audio_cobalt', 'download_media_audio', '_media_audio_ytdlp_once',
-    '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message',
+    '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message', 'with_retry',
 }
 module = ast.Module(body=[node for node in source.body
                           if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in FUNCTIONS],
                     type_ignores=[])
+
+# Module-level compiled regexes referenced by the extracted functions.
+CONSTANTS = ast.Module(
+    body=[node for node in source.body if isinstance(node, ast.Assign)
+          and any(isinstance(t, ast.Name) and t.id in ('NON_MUSIC_RE', 'MUSIC_HINT_RE') for t in node.targets)],
+    type_ignores=[])
+const_env = {'re': re}
+exec(compile(CONSTANTS, 'app.py', 'exec'), const_env)
 
 
 def api_track(number, *, policy='ALLOW', protocol='progressive', preset='mp3_128', mime='audio/mpeg',
@@ -105,6 +114,88 @@ class MusicTests(unittest.TestCase):
         self.assertFalse(e['is_downloadable'](track))
         track['duration'] = 50
         self.assertTrue(e['is_downloadable'](track))
+
+    def test_non_music_content_is_filtered_out_of_search(self):
+        e = self.env
+        for changes in ({'title': 'Podcast episode 12'}, {'title': 'Документальный фильм о войне'},
+                        {'title': 'Gaming gameplay walkthrough'}, {'title': 'World news today'},
+                        {'title': 'Shorts clip'}, {'title': 'Аудиокнига часть 3'},
+                        {'title': 'Python dars 2'}, {'title': 'Interview with the director'},
+                        {'title': 'Unboxing the new phone'}, {'title': 'Выпуск 34'}):
+            self.assertIsNone(e['youtube_track_from_entry'](youtube_entry(**changes)), changes)
+        # plain songs and official music releases still pass
+        for changes in ({'title': 'Artist - Song'}, {'title': 'Artist - Song (Official Music Video)'},
+                        {'title': 'Artist - Song (Lyrics)'}):
+            self.assertIsNotNone(e['youtube_track_from_entry'](youtube_entry(**changes)), changes)
+
+    def test_music_score_prefers_official_music_channels(self):
+        e = self.env
+        topic = e['youtube_track_from_entry'](youtube_entry(channel='Artist - Topic'))
+        vevo = e['youtube_track_from_entry'](youtube_entry(channel='ArtistVEVO'))
+        random = e['youtube_track_from_entry'](youtube_entry(channel='Random Vlogs', title='Artist - Song'))
+        official = e['youtube_track_from_entry'](
+            youtube_entry(channel='Random Vlogs', title='Artist - Song (Official Audio)'))
+        self.assertGreater(topic['music_score'], random['music_score'])
+        self.assertGreater(vevo['music_score'], random['music_score'])
+        self.assertGreater(official['music_score'], random['music_score'])
+        self.assertEqual(random['music_score'], 0)
+
+    def test_inline_results_are_strictly_capped_by_duration(self):
+        e = self.env
+        base = e['track_from_api'](api_track(1))
+        base['duration'] = 211
+        self.assertTrue(e['inline_eligible'](base))
+        self.assertTrue(e['inline_eligible'](dict(base, duration=720)))   # 12:00 allowed
+        self.assertFalse(e['inline_eligible'](dict(base, duration=721)))  # 12:01 dropped
+        self.assertFalse(e['inline_eligible'](dict(base, duration=49)))   # too short
+        yt = e['youtube_track_from_entry'](youtube_entry())
+        e['mark_protected'](yt)
+        self.assertFalse(e['inline_eligible'](yt))  # protected tracks are not offered inline
+
+    def test_youtube_search_queries_music_first_and_falls_back_to_web(self):
+        e = self.env
+        seen_queries = []
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False, process=False):
+                seen_queries.append(url)
+                if url.startswith('https://music.youtube.com/'):
+                    raise yt_dlp.utils.DownloadError('music search blocked')
+                return {'entries': [youtube_entry()]}
+
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        tracks = e['_search_youtube']('artist song', 5)
+        self.assertEqual([t['id'] for t in tracks], ['yt_abcdefghijk'])
+        self.assertTrue(seen_queries[0].startswith('https://music.youtube.com/search?q='))
+        self.assertTrue(seen_queries[-1].startswith('ytsearch'))
+        # with music search disabled, the web search is the first query
+        e['YOUTUBE_MUSIC_SEARCH'] = False
+        self.cache.clear()
+        seen_queries.clear()
+        e['_search_youtube']('artist song', 5)
+        self.assertTrue(seen_queries[0].startswith('ytsearch'))
+
+    def test_youtube_search_ranks_music_releases_first(self):
+        e = self.env
+        entries = [youtube_entry('aaaaaaaaaaa', channel='Random Vlogs', title='Song'),
+                   youtube_entry('bbbbbbbbbbb', channel='Artist - Topic', title='Song')]
+        extractor = Mock()
+        extractor.__enter__ = Mock(return_value=extractor)
+        extractor.__exit__ = Mock(return_value=False)
+        extractor.extract_info.return_value = {'entries': entries}
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=Mock(return_value=extractor))
+        e['YOUTUBE_MUSIC_SEARCH'] = False
+        tracks = e['_search_youtube']('song', 10)
+        self.assertEqual([t['id'] for t in tracks], ['yt_bbbbbbbbbbb', 'yt_aaaaaaaaaaa'])
 
     def test_emoji_are_removed_without_hiding_the_song(self):
         e = self.env
@@ -185,8 +276,9 @@ class MusicTests(unittest.TestCase):
         self.env = {
             'InstagramMediaIE': InstagramMediaIE, 'is_instagram_post': is_instagram_post,
             'MAX_CAROUSEL_ITEMS': 30, 're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
-            'functools': functools, 'html': html, 'types': types,
-            'hashlib': hashlib, 'parse_qsl': parse_qsl, 'urlparse': urlparse, 'urljoin': urljoin,
+            'functools': functools, 'html': html, 'types': types, 'requests': requests,
+            'hashlib': hashlib, 'parse_qsl': parse_qsl, 'quote_plus': quote_plus, 'urlparse': urlparse,
+            'urljoin': urljoin,
             'contextmanager': contextmanager, 'MozillaCookieJar': MozillaCookieJar,
             'http': self.http, 'sc_guest_http': self.guest_http, 'yt_dlp': yt_dlp,
             'log': logging.getLogger('test'), 'cache_get': cache_get, 'cache_set': cache_set,
@@ -197,7 +289,8 @@ class MusicTests(unittest.TestCase):
             'SEARCH_LIMIT': 30, 'SEARCH_CACHE_TTL': 1800, 'SEARCH_WAIT_SECONDS': 1,
             'SEARCH_GRACE_SECONDS': 0.01, 'FIRST_COMPLETED': FIRST_COMPLETED, 'time': time,
             'SC_SEARCH_PAGES': 3, 'UNAVAILABLE_TTL': 3600, 'MAX_TRACK_SECONDS': 1200,
-            'MIN_TRACK_SECONDS': 50, 'MAX_YOUTUBE_MUSIC_SECONDS': 600,
+            'MIN_TRACK_SECONDS': 50, 'MAX_YOUTUBE_MUSIC_SECONDS': 600, 'INLINE_MAX_SECONDS': 720,
+            'YOUTUBE_MUSIC_SEARCH': True,
             'MAX_UPLOAD_BYTES': 49 * 1024 * 1024, 'SC_API': 'https://api-v2.soundcloud.com',
             'SEARCH_POOL': self.pool, 'SEGMENT_POOL': self.pool, 'YOUTUBE_SEARCH_ENABLED': True, 'wait': wait,
             'TRACKS_PER_PAGE': 10, 'tracks_count': lambda n: f'{n} tracks',
@@ -207,6 +300,7 @@ class MusicTests(unittest.TestCase):
             '_inline_busy': set(), '_inline_lock': threading.Lock(), 'STORAGE_CHAT_ID': None,
             'BOT_USERNAME': 'examplebot', 't': lambda key, **kwargs: key,
             'sc_client_id': lambda refresh=False: 'client-id',
+            'NON_MUSIC_RE': const_env['NON_MUSIC_RE'], 'MUSIC_HINT_RE': const_env['MUSIC_HINT_RE'],
         }
         exec(compile(module, 'app.py', 'exec'), self.env)
 
@@ -451,7 +545,7 @@ class MusicTests(unittest.TestCase):
         self.assertEqual([t['id'] for t in tracks], ['yt_abcdefghijk', 'yt_56789012345'])
         self.assertEqual(tracks[0]['url'], 'https://www.youtube.com/watch?v=abcdefghijk')
         self.assertEqual((tracks[0]['artist'], tracks[0]['title']), ('Artist', 'Song'))
-        self.assertTrue(any(key.startswith('ytsearch5:') for key in self.cache))
+        self.assertTrue(any(key.startswith('ytsearch6:') for key in self.cache))
         self.assertEqual(ydl_factory.call_args.args[0]['extract_flat'], 'in_playlist')
         self.assertEqual(ydl_factory.call_args.args[0]['retries'], 0)
         self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch'))
