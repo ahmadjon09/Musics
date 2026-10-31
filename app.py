@@ -1010,6 +1010,48 @@ def remux_to_m4a(data):
             return f.read()
 
 
+def _probe_duration(path):
+    """Actual media duration of a file in seconds via ffprobe; None on any failure.
+
+    Used to detect truncated downloads: a cut-off file must never be sent to
+    the user as if it were the full track.
+    """
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, timeout=30)
+        return float(out.stdout.decode().strip() or 0) or None
+    except Exception:
+        return None
+
+
+def _probe_bytes_duration(data):
+    """Duration of an in-memory audio blob (writes a temp file for ffprobe)."""
+    with ram_tempdir() as d:
+        path = os.path.join(d, "probe")
+        with open(path, "wb") as f:
+            f.write(data)
+        return _probe_duration(path)
+
+
+def _check_not_truncated(actual_duration, expected_duration, approx_size, actual_size):
+    """Raise RuntimeError if the downloaded media is clearly shorter/smaller
+    than the source metadata says it should be (i.e. the transfer was cut off)."""
+    if expected_duration and actual_duration and actual_duration < expected_duration * 0.9:
+        raise RuntimeError(
+            f"truncated: got {actual_duration:.0f}s of {expected_duration:.0f}s expected")
+    if approx_size and actual_size and actual_size < approx_size * 0.8:
+        raise RuntimeError(f"truncated: got {actual_size} bytes of ~{approx_size} expected")
+
+
+def _fetch_segment(url, guest=False):
+    """One HLS segment with retries — a single stalled segment used to abort
+    the whole SoundCloud stream and fall back (or fail) mid-download."""
+    return with_retry(lambda: fetch_bytes(url, guest=guest), attempts=3, base_delay=0.5,
+                      log_ctx="segment")
+
+
 def download_audio_direct(track):
     """Return (audio_bytes, ext) using the SoundCloud API and parallel HLS download."""
     tc = pick_transcoding(track.get("transcodings") or [])
@@ -1022,26 +1064,44 @@ def download_audio_direct(track):
         raise ProtectedTrackError("Only a preview is available")
     is_mp3 = "mpeg" in tc["mime"].lower() or tc["preset"].lower().startswith("mp3")
     if tc["protocol"].lower() in ("progressive", "http"):
-        data = fetch_bytes(stream_url, guest=guest)
+        data = _fetch_segment(stream_url, guest=guest)
     else:
         response = (sc_guest_http if guest else http).get(stream_url, timeout=15)
         response.raise_for_status()
         init, segments = parse_m3u8(response.text, stream_url)
         if not segments:
             raise RuntimeError("Empty audio playlist")
-        parts = list(SEGMENT_POOL.map(functools.partial(fetch_bytes, guest=guest),
+        parts = list(SEGMENT_POOL.map(functools.partial(_fetch_segment, guest=guest),
                                       ([init] if init else []) + segments))
         if is_mp3:
             parts = [clean_mp3_segment(p) for p in parts]
         data = b"".join(parts)
+    # Verify the joined stream is the full track, not a cut-off transfer.
+    _check_not_truncated(_probe_bytes_duration(data), track.get("duration") or 0, 0, 0)
     if is_mp3:
         return data, "mp3"  # MP3 segments simply concatenate into a valid MP3
     return remux_to_m4a(data), "m4a"
 
 
 def download_audio_ytdlp(url, source="soundcloud", original_only=False, guest=False):
-    return _with_youtube_proxy(
-        url, lambda proxy: _download_audio_ytdlp_once(url, source, original_only, guest, proxy))
+    """yt-dlp audio download with proxy fallback (inside _with_youtube_proxy) plus
+    one full retry for transient failures (timeouts, truncated transfers) — every
+    attempt uses a fresh temp dir, so partial files are never reused."""
+    attempts = 2
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _with_youtube_proxy(
+                url, lambda proxy: _download_audio_ytdlp_once(url, source, original_only, guest, proxy))
+        except (yt_dlp.utils.DownloadError, RuntimeError) as e:
+            text = str(e)
+            if _availability_reason(e) or "larger than 50 MB" in text or "Only a preview" in text:
+                raise  # permanent (DRM/region/age-gate/size) — retrying would not help
+            last_error = e
+            if attempt < attempts:
+                log.info("audio download attempt %d/%d failed (%s); retrying",
+                         attempt, attempts, type(e).__name__)
+    raise last_error
 
 
 def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
@@ -1062,14 +1122,22 @@ def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
             "quiet": True, "no_warnings": True, "noplaylist": True,
             "format": audio_format,
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
-            "socket_timeout": 20, "retries": 1, "js_runtimes": {"node": {}},
+            "socket_timeout": 30, "retries": 3, "fragment_retries": 10,
+            "js_runtimes": {"node": {}},
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_TRACK_SECONDS}"),
         }
+        if source == "youtube":
+            # YouTube audio is usually DASH/HLS: parallel fragments + big chunks make
+            # the transfer much faster and far less likely to stall mid-stream
+            # (the "audio gets cut off" symptom on HF's blocked/slow egress).
+            opts.update({"concurrent_fragment_downloads": 8,
+                         "http_chunk_size": 4 * 1024 * 1024,
+                         "hls_prefer_native": True})
         if proxy is not None:
             opts["proxy"] = proxy
             if proxy:
                 # ffmpeg cannot use SOCKS directly; prefer yt-dlp's native HLS downloader.
-                opts.update({"socket_timeout": 12, "hls_prefer_native": True, "logger": _YTDLP_PROXY_LOGGER})
+                opts.update({"socket_timeout": 15, "hls_prefer_native": True, "logger": _YTDLP_PROXY_LOGGER})
         with ytdlp_options_for_url(url, opts, guest=guest) as cookie_opts:
             with yt_dlp.YoutubeDL(cookie_opts) as ydl:
                 info = ydl.extract_info(url, download=True) or {}
@@ -1081,8 +1149,16 @@ def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
                 raise RuntimeError("File is larger than 50 MB")
             raise RuntimeError("Download failed")
         path = files[0]
-        if os.path.getsize(path) > MAX_UPLOAD_BYTES:
+        size = os.path.getsize(path)
+        if size > MAX_UPLOAD_BYTES:
             raise RuntimeError("File is larger than 50 MB")
+        # Truncation guard: compare the real media duration/size with the metadata.
+        # A transfer that was cut off (stalled fragment, dropped proxy connection)
+        # must trigger a retry, not be sent to the user as a "complete" track.
+        expected_dur = info.get("duration") or 0
+        approx_size = info.get("filesize") or info.get("filesize_approx") or 0
+        actual_dur = _probe_duration(path) if (expected_dur or approx_size) else None
+        _check_not_truncated(actual_dur, expected_dur, approx_size, size)
         ext = path.rsplit(".", 1)[-1].lower()
         with open(path, "rb") as f:
             data = f.read()

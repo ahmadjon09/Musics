@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -38,7 +39,8 @@ FUNCTIONS = {
     'is_music_video', 'music_score', 'youtube_track_from_entry', 'inline_eligible', '_youtube_options',
     '_search_youtube', '_merge_search_results',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
-    '_download_audio_ytdlp_once', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
+    '_download_audio_ytdlp_once', '_probe_duration', '_probe_bytes_duration', '_check_not_truncated',
+    '_fetch_segment', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
     'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_media_ytdlp_once',
     '_audio_cobalt', 'download_media_audio', '_media_audio_ytdlp_once',
     '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message', 'with_retry',
@@ -276,6 +278,7 @@ class MusicTests(unittest.TestCase):
         self.env = {
             'InstagramMediaIE': InstagramMediaIE, 'is_instagram_post': is_instagram_post,
             'MAX_CAROUSEL_ITEMS': 30, 're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
+            'subprocess': subprocess, '_probe_duration': lambda path: None,
             'functools': functools, 'html': html, 'types': types, 'requests': requests,
             'hashlib': hashlib, 'parse_qsl': parse_qsl, 'quote_plus': quote_plus, 'urlparse': urlparse,
             'urljoin': urljoin,
@@ -786,6 +789,130 @@ class MusicTests(unittest.TestCase):
         combined = {'format_id': '18', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'mp4a'}
         context = {'formats': [combined], 'incomplete_formats': False, 'has_merged_format': False}
         self.assertEqual(list(selector(context))[0]['format_id'], '18')
+
+    def test_truncated_youtube_audio_is_detected_and_retried(self):
+        e = self.env
+        calls = []
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                calls.append(url)
+                Path(self.options['outtmpl'].replace('%(ext)s', 'm4a')).write_bytes(b'x' * 90000)
+                return {'id': 'abcdefghijk', 'duration': 211, 'filesize': 100000}
+
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        # first attempt probes as 10s of 211s -> truncated -> one retry; then full
+        e['_probe_duration'] = Mock(side_effect=[10, 211])
+        data, ext = e['download_audio_ytdlp']('https://youtu.be/abcdefghijk', source='youtube')
+        self.assertEqual((data, ext), (b'x' * 90000, 'm4a'))
+        self.assertEqual(len(calls), 2)
+
+    def test_youtube_audio_opts_use_parallel_fragments(self):
+        e = self.env
+        seen_opts = []
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                seen_opts.append(dict(options))
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                Path(self.options['outtmpl'].replace('%(ext)s', 'm4a')).write_bytes(b'audio')
+                return {'id': 'abcdefghijk'}
+
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        e['download_audio_ytdlp']('https://youtu.be/abcdefghijk', source='youtube')
+        yt_opts = seen_opts[-1]
+        self.assertEqual(yt_opts['concurrent_fragment_downloads'], 8)
+        self.assertEqual(yt_opts['http_chunk_size'], 4 * 1024 * 1024)
+        self.assertTrue(yt_opts['hls_prefer_native'])
+        self.assertGreaterEqual(yt_opts['fragment_retries'], 5)
+        self.assertGreaterEqual(yt_opts['socket_timeout'], 20)
+        # ...but SoundCloud downloads keep the plain progressive path
+        e['download_audio_ytdlp']('https://soundcloud.com/a/b')
+        self.assertNotIn('concurrent_fragment_downloads', seen_opts[-1])
+
+    def test_permanent_audio_errors_are_not_retried(self):
+        e = self.env
+        calls = []
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                calls.append(url)
+                raise yt_dlp.utils.DownloadError('This video is DRM protected')
+
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        with self.assertRaises(yt_dlp.utils.DownloadError):
+            e['download_audio_ytdlp']('https://youtu.be/abcdefghijk', source='youtube')
+        self.assertEqual(len(calls), 1)  # DRM: no pointless retry
+
+    def test_transient_audio_failure_is_retried_once(self):
+        e = self.env
+        calls = []
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True):
+                calls.append(url)
+                if len(calls) == 1:
+                    raise yt_dlp.utils.DownloadError('HTTP Error 503: Service Unavailable')
+                Path(self.options['outtmpl'].replace('%(ext)s', 'm4a')).write_bytes(b'ok')
+                return {'id': 'abcdefghijk'}
+
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
+        self.assertEqual(e['download_audio_ytdlp']('https://youtu.be/abcdefghijk', source='youtube'),
+                         (b'ok', 'm4a'))
+        self.assertEqual(len(calls), 2)
+
+    def test_fetch_segment_retries_a_stalled_segment(self):
+        e = self.env
+        e['fetch_bytes'] = Mock(side_effect=[requests.Timeout('stalled'), b'segment'])
+        self.assertEqual(e['_fetch_segment']('https://cdn/seg1.mp3'), b'segment')
+        self.assertEqual(e['fetch_bytes'].call_count, 2)
+
+    def test_direct_soundcloud_download_detects_truncation(self):
+        e = self.env
+        track = e['_tracks_from_collection']([api_track(1, protocol='progressive')])[0]
+        e['sc_get'] = Mock(return_value={'url': 'https://cdn.soundcloud.com/stream.mp3'})
+        e['fetch_bytes'] = Mock(return_value=b'partial-audio')
+        e['_probe_bytes_duration'] = Mock(return_value=10)  # track is 210 s
+        with self.assertRaises(RuntimeError) as caught:
+            e['download_audio_direct'](track)
+        self.assertIn('truncated', str(caught.exception))
+        e['_probe_bytes_duration'] = Mock(return_value=210)
+        self.assertEqual(e['download_audio_direct'](track), (b'partial-audio', 'mp3'))
 
     def test_soundcloud_link_fallback_uses_the_sc_cookie_and_rejects_previews(self):
         e = self.env

@@ -164,10 +164,17 @@ Running cobalt in another HF Space does not necessarily change its network reput
   media URLs are IP-bound). With `YOUTUBE_PROXY`/`WARP_ENABLED`, yt-dlp uses the proxy for
   both extraction and transfer and prefers its native HLS downloader (`hls_prefer_native`).
 - **Speed knobs already enabled:** media downloads use `concurrent_fragment_downloads: 4`
-  and `http_chunk_size: 4 MB`; SoundCloud direct streams download all HLS segments in
-  parallel (24 workers) into RAM; temporary files live in `/dev/shm`. Large Telegram
-  uploads get `UPLOAD_TIMEOUT=180` s instead of the 30 s default, so a ~50 MB track is
-  no longer cut off mid-upload.
+  and `http_chunk_size: 4 MB`; YouTube **audio** tracks additionally use
+  `concurrent_fragment_downloads: 8`, `http_chunk_size: 4 MB`, `fragment_retries: 10`,
+  `retries: 3` and the native HLS downloader; SoundCloud direct streams download all HLS
+  segments in parallel (24 workers, each segment retried 3×) into RAM; temporary files
+  live in `/dev/shm`. Large Telegram uploads get `UPLOAD_TIMEOUT=180` s instead of the
+  30 s default, so a ~50 MB track is no longer cut off mid-upload.
+- **Truncation guard:** after every download the real media duration/size (ffprobe) is
+  compared with the source metadata; a cut-off transfer raises `truncated: …` and is
+  retried once in a fresh temp dir (`download_audio_ytdlp`), then falls back to cobalt.
+  Permanent errors (DRM, region lock, age gate, >50 MB) are never retried. A truncated
+  file is never sent to the user as a "complete" track.
 - **Telegram API via Cloudflare:** `TELEGRAM_API_URL` (Worker snippet above) is required
   on HF; API calls are retried automatically and answered within `TG_READ_TIMEOUT`.
 
