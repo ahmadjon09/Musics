@@ -224,6 +224,21 @@ hosting). It is the bot's rich interface and its admin dashboard.
 
 The bot never serves `ADMIN_IDS`, the bot token, or track auth tokens to any client.
 
+**Mini App button** — after a successful track/media download, the bot sends a small message
+with a Web App button that opens the Mini App player (private chats only — Telegram rejects
+Web App buttons in groups). Users who are in `ADMIN_IDS` get the Admin Panel button instead,
+which opens the Mini App directly on the Dashboard tab.
+
+**Modern Telegram UX** (Telegram Bot API):
+- **Rich messages** — result/list/lyrics messages are sent as Rich Messages (Bot API 10.1)
+  with a plain-message fallback when the server doesn't support them; the search workflow
+  uses animated **rich message drafts** for progress in private chats.
+- **Parallel search** — when the bot recognizes a song (audio/voice/video), the track search
+  starts in the background the moment Shazam succeeds, so the cover card and the search run
+  in parallel; the results are delivered once both are ready.
+- **Edit-in-place** — the 🔍/⌛ loading message is edited into the final content (results page,
+  lyrics, audio, downloaded media) instead of being deleted and replaced with a new message.
+
 ### Instagram / Facebook / X media fixes
 
 - **Instagram** — carousels/videos come from the custom `InstagramMediaIE` (original photo slides,

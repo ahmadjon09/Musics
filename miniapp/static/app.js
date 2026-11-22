@@ -91,7 +91,10 @@
       state.history = data.history || [];
       renderUser(data.user);
       renderLibrary(state.history);
-      if (state.admin) $("tab-admin").hidden = false;
+      if (state.admin) {
+        $("tab-admin").hidden = false;
+        if (window.location.hash === "#admin") switchTab("admin");
+      }
     } catch (e) {
       showUnauthBanner();
       toast("Sign-in failed: " + e.message);
@@ -122,6 +125,10 @@
     $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     if (name === "admin") loadAdmin();
+    try {
+      const hash = name === "admin" ? "#admin" : "";
+      if (history.replaceState) history.replaceState(null, "", hash + window.location.search);
+    } catch (_) {}
   }
 
   /* ---------- tracks: rendering ---------- */

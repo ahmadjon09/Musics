@@ -267,6 +267,41 @@ TEXTS = {
         "ru": "🛠️ <b>Техническое обслуживание</b> — бот временно недоступен. Попробуйте позже.",
         "uz": "🛠️ <b>Texnik xizmat davom etmoqda</b> — bot vaqtincha mavjud emas. Keyinroq urinib ko'ring.",
     },
+    "miniapp_hint": {
+        "en": "🎧 <b>Mini App</b> — browse, search and play your music inside Telegram.",
+        "ru": "🎧 <b>Mini App</b> — поиск и воспроизведение музыки прямо в Telegram.",
+        "uz": "🎧 <b>Mini App</b> — musiqani Telegram ichida qidiring va tinglang.",
+    },
+    "miniapp_admin_hint": {
+        "en": "📊 <b>Admin panel</b> — bot status, logs and controls.",
+        "ru": "📊 <b>Панель администратора</b> — статус, логи и управление ботом.",
+        "uz": "📊 <b>Admin paneli</b> — bot holati, loglar va boshqaruv.",
+    },
+    "btn_open_miniapp": {
+        "en": "🎧 Open Mini App",
+        "ru": "🎧 Открыть Mini App",
+        "uz": "🎧 Mini App'ni ochish",
+    },
+    "btn_admin_panel": {
+        "en": "📊 Open Admin Panel",
+        "ru": "📊 Открыть панель администратора",
+        "uz": "📊 Admin panelini ochish",
+    },
+    "draft_finding": {
+        "en": "🔎 Finding the music…",
+        "ru": "🔎 Ищу музыку…",
+        "uz": "🔎 Musiqani qidiryapman…",
+    },
+    "draft_searching": {
+        "en": "🎧 Searching for tracks…",
+        "ru": "🎧 Ищу треки…",
+        "uz": "🎧 Treklarni qidiryapman…",
+    },
+    "items_sent": {
+        "en": "⬇️ Sent {n} items",
+        "ru": "⬇️ Отправлено: {n}",
+        "uz": "⬇️ Yuborildi: {n} ta",
+    },
     "unknown_command": {
         "en": "Unknown command — see /help",
         "ru": "Неизвестная команда — см. /help",
