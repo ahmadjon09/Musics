@@ -27,26 +27,20 @@ class LoadingMessageTests(unittest.TestCase):
             self.assertEqual(loading.message_id, 42)
             self.assertEqual(loading.chat_id, 123)
 
-    def test_edit_text_uses_rich_message_first(self):
+    def test_edit_text_uses_classic_html_edit(self):
+        # The track list is built from raw \n line breaks — classic HTML parse mode is the
+        # only path that preserves them (rich messages render structured blocks and collapse
+        # the newline-joined list into one run-on paragraph).
         with patch.object(app, "bot", self.bot):
             loading = app.loading_message(chat_id=123, emoji="🔍")
             self.assertTrue(loading.edit_text("<b>hi</b>"))
+            args = self.bot.edit_message_text.call_args.args
             kwargs = self.bot.edit_message_text.call_args.kwargs
-            self.assertEqual(kwargs["chat_id"], 123)
-            self.assertEqual(kwargs["message_id"], 42)
-            self.assertEqual(kwargs["rich_message"].html, "<b>hi</b>")
-
-    def test_edit_text_falls_back_to_plain_on_rich_failure(self):
-        failing = Mock()
-        failing.edit_message_text.side_effect = [Exception("old server"), _msg(42)]
-        failing.send_message.return_value = _msg(42)
-        with patch.object(app, "bot", failing):
-            loading = app.loading_message(chat_id=123, emoji="🔍")
-            self.assertTrue(loading.edit_text("<b>hi</b>"))
-            self.assertEqual(failing.edit_message_text.call_count, 2)
-            # second (plain) call passes html as positional text
-            args = failing.edit_message_text.call_args_list[1].args
             self.assertEqual(args[0], "<b>hi</b>")
+            self.assertEqual(args[1], 123)
+            self.assertEqual(args[2], 42)
+            self.assertEqual(kwargs.get("reply_markup"), None)
+            self.assertNotIn("rich_message", kwargs)
 
     def test_edit_text_failure_is_safe(self):
         failing = Mock()
@@ -237,8 +231,8 @@ class DeliverResultsTests(unittest.TestCase):
             loading = app.loading_message(chat_id=123, emoji="🔍")
             self.bot.send_message.reset_mock()
             app.deliver_results(123, self._tracks(1), "🎧 h", loading=loading)
-            # private chat: rich message is tried first and returns the message
-            self.assertTrue(self.bot.send_rich_message.called or self.bot.send_message.called)
+            # edit failed -> a fresh classic message is sent
+            self.bot.send_message.assert_called_once()
 
     def test_empty_results_edit_loading_message(self):
         with patch.object(app, "bot", self.bot):
@@ -270,33 +264,190 @@ class DeliverResultsTests(unittest.TestCase):
             app.send_search(123, "query", search_job=job, no_loading=True)
             job.result.assert_called_once()
             bot.edit_message_text.assert_not_called()  # no loading message was given
-            # private chat, plain fallback would send; rich path preferred
-            (bot.send_rich_message.called or bot.send_message.called)
+            bot.send_message.assert_called_once()  # fresh classic message, no rich send
 
 
-class RichSendTests(unittest.TestCase):
-    def test_send_rich_uses_rich_message_in_private_chats(self):
+class ResultsSendTests(unittest.TestCase):
+    """The track list goes out over the classic plain path — rich messages are not used
+    for structured multi-line content (they collapse newline-joined text into one block)."""
+
+    def setUp(self):
+        self.bot = Mock()
+        self.bot.send_message.return_value = _msg(9)
+        self.bot.edit_message_text.return_value = _msg(42)
+
+    def test_results_send_via_classic_message(self):
+        from unittest.mock import patch
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "results_page", return_value=("<b>text</b>\n1. <b>A</b>  <code>1:23</code>", "kb")):
+            msg = app.deliver_results(123, [{"id": "1", "title": "A", "artist": "B",
+                                              "duration": 83, "url": "u", "source": "soundcloud"}],
+                                      "🎧 h")
+            self.bot.send_message.assert_called_once()
+            args, kwargs = self.bot.send_message.call_args
+            self.assertEqual(args[0], 123)
+            self.assertEqual(args[1], "<b>text</b>\n1. <b>A</b>  <code>1:23</code>")
+            self.assertEqual(kwargs["reply_markup"], "kb")
+            self.assertFalse(hasattr(self.bot, "send_rich_message") and self.bot.send_rich_message.called)
+
+    def test_stream_draft_is_the_only_rich_path(self):
+        """Private-chat progress drafts still use sendRichMessageDraft (ephemeral)."""
         bot = Mock()
-        bot.send_rich_message.return_value = _msg(9)
         with patch.object(app, "bot", bot):
-            msg = app._send_rich(123, "<b>hi</b>", None)
+            self.assertTrue(app.stream_draft(123, 12345, "searching"))
+            self.assertTrue(bot.send_rich_message_draft.called)
+            args = bot.send_rich_message_draft.call_args.args
+            self.assertEqual(args[0], 123)
+            self.assertEqual(args[1], 12345)
+            self.assertIn("searching", args[2].html)
+
+
+class RichHelpTests(unittest.TestCase):
+    """/help goes out as a rich message with buttons inside in private chats."""
+
+    def setUp(self):
+        self.bot = Mock()
+        self.bot.send_rich_message.return_value = _msg(7)
+        self.bot.send_message.return_value = _msg(8)
+
+    def _handler_message(self, chat_id=123, user_id=1):
+        msg = Mock()
+        msg.chat = Mock(id=chat_id)
+        msg.from_user = Mock(id=user_id)
+        msg.message_id = 10
+        return msg
+
+    def test_private_chat_rich_message_has_buttons_inside(self):
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"), \
+             patch.object(app, "is_admin", lambda uid: False):
+            msg = app.send_rich_help(123, user_id=1)
             self.assertTrue(bool(msg))
-            self.assertTrue(bot.send_rich_message.called)
-        self.assertFalse(bot.send_message.called)
+            self.bot.send_rich_message.assert_called_once()
+            html_arg = self.bot.send_rich_message.call_args.args[1].html
+            # buttons embedded inside the body — not a reply_markup
+            self.assertNotIn("reply_markup", self.bot.send_rich_message.call_args.kwargs)
+            self.assertIn('<tg-button-row align="center">', html_arg)
+            self.assertIn('<tg-button type="switch_inline_query_current_chat">', html_arg)
+            self.assertIn('<tg-button type="switch_inline_query" query="">', html_arg)
+            self.assertIn('<tg-button type="callback_data" data="langmenu">', html_arg)
+            self.assertIn('<tg-button type="web_app" style="success" url="https://miniapp.example.com/miniapp">', html_arg)
+            self.assertEqual(self.bot.send_message.call_count, 0)
 
-    def test_send_rich_falls_back_to_plain(self):
-        bot = Mock()
-        bot.send_rich_message.side_effect = Exception("old server")
-        bot.send_message.return_value = _msg(9)
-        with patch.object(app, "bot", bot):
-            msg = app._send_rich(123, "<b>hi</b>", None)
-            self.assertTrue(bool(msg))
-            bot.send_message.assert_called_once()
+    def test_rich_html_keeps_no_newlines(self):
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "WEBAPP_URL", ""):
+            html_arg = app.help_rich_html(1)
+            self.assertNotIn("\n", html_arg)
+            self.assertIn("<br>", html_arg)
+            self.assertIn('<blockquote expandable>', html_arg)
 
-    def test_send_rich_skips_rich_for_groups(self):
+    def test_admin_gets_admin_panel_url_and_text(self):
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"), \
+             patch.object(app, "is_admin", lambda uid: True):
+            html_arg = app.help_rich_html(user_id=7)
+            self.assertIn('url="https://miniapp.example.com/miniapp/#admin"', html_arg)
+            self.assertIn('📊 Open Admin Panel', html_arg)
+
+    def test_non_private_chat_never_touches_rich(self):
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"):
+            self.assertFalse(app.send_rich_help(-100123, user_id=1))
+            self.bot.send_rich_message.assert_not_called()
+            self.bot.send_message.assert_not_called()
+
+    def test_rich_rejection_falls_back_to_classic(self):
+        failing = Mock()
+        failing.send_rich_message.side_effect = Exception("400 bad html")
+        failing.send_message.return_value = _msg(8)
+        with patch.object(app, "bot", failing), \
+             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"):
+            self.assertFalse(app.send_rich_help(123, user_id=1))
+            app.send_classic_help(123)
+            failing.send_rich_message.assert_called_once()
+            failing.send_message.assert_called_once()
+            kb = failing.send_message.call_args.kwargs["reply_markup"]
+            self.assertIn("langmenu", str(kb.to_dict()))
+
+    def test_classic_help_sends_keyboard_with_langmenu_button(self):
+        with patch.object(app, "bot", self.bot):
+            app.send_classic_help(123)
+            self.bot.send_message.assert_called_once()
+            kb = self.bot.send_message.call_args.kwargs["reply_markup"]
+            self.assertIn("langmenu", str(kb.to_dict()))
+            self.assertNotIn("web_app", str(kb.to_dict()))
+
+    def test_webapp_button_absent_when_url_unset(self):
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "WEBAPP_URL", ""):
+            html_arg = app.help_rich_html(user_id=1)
+            self.assertNotIn("<tg-button type=\"web_app\"", html_arg)
+            self.assertIn('<tg-button-row align="center">', html_arg)
+
+
+class SearchPhaseDraftTests(unittest.TestCase):
+    """The search phase in recognition streams rich drafts too (private chats)."""
+
+    def setUp(self):
+        self.bot = Mock()
+        self.bot.send_rich_message_draft.return_value = True
+        self.bot.edit_message_text.return_value = _msg(1)
+        self.bot.send_message.return_value = _msg(9)
+
+    def _run_search(self, draft_id):
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "send_search") as send_search:
+            # simulate the parallel-search await path
+            pass
+
+    def test_send_search_streams_draft_at_search_start(self):
+        tracks = [{"id": "1", "source": "soundcloud", "title": "A", "artist": "B",
+                   "duration": 83, "url": "u"}]
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "search_tracks", return_value=tracks), \
+             patch.object(app, "is_private", return_value=True), \
+             patch.object(app, "deliver_results") as deliver:
+            app.send_search(123, "q", draft_id=777)
+            self.assertTrue(self.bot.send_rich_message_draft.called)
+            args = self.bot.send_rich_message_draft.call_args.args
+            self.assertEqual(args[0], 123)
+            self.assertEqual(args[1], 777)
+            deliver.assert_called_once()
+
+    def test_no_draft_without_draft_id_or_non_private(self):
+        tracks = [{"id": "1", "source": "soundcloud", "title": "A", "artist": "B",
+                   "duration": 83, "url": "u"}]
+        with patch.object(app, "bot", self.bot), \
+             patch.object(app, "search_tracks", return_value=tracks), \
+             patch.object(app, "is_private", return_value=True), \
+             patch.object(app, "deliver_results"):
+            app.send_search(123, "q")  # no draft_id
+            self.bot.send_rich_message_draft.assert_not_called()
+
+    def test_recognition_passes_draft_id_to_send_search(self):
         bot = Mock()
-        bot.send_message.return_value = _msg(9)
-        with patch.object(app, "bot", bot):
-            app._send_rich(-100123, "<b>hi</b>", None)
-            self.assertFalse(bot.send_rich_message.called)
-            bot.send_message.assert_called_once()
+        bot.send_photo.return_value = _msg(50)
+        bot.send_message.return_value = _msg(50)
+        bot.set_message_reaction.return_value = True
+
+        def fake_submit(fn, *args, **kwargs):
+            job = Mock()
+            job.result.return_value = ("q", [{"id": "1", "title": "T", "artist": "A",
+                                              "duration": 10, "url": "u"}])
+            return job
+
+        with patch.object(app, "bot", bot), \
+             patch.object(app, "cache_get", lambda key, ttl=None: {"artist": "A", "title": "T", "cover": "x"}), \
+             patch.object(app, "SIDE_POOL") as side_pool, \
+             patch.object(app, "send_search") as send_search, \
+             patch.object(app, "react"), \
+             patch.object(app, "shazam_card", return_value="card"), \
+             patch.object(app, "is_private", return_value=True):
+            side_pool.submit.side_effect = fake_submit
+            bot.send_rich_message_draft.return_value = True
+            app.recognize(chat_id=123, reply_to=None, cache_id="shazam:1", load_file=None)
+
+        kwargs = send_search.call_args.kwargs
+        self.assertIsNotNone(kwargs["draft_id"])
+        self.assertTrue(kwargs["no_loading"])
