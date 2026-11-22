@@ -156,6 +156,29 @@ class SQLiteStore:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM kv WHERE key = ?", (key,))
 
+    def keys_with_prefix(self, prefix):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key FROM kv WHERE key LIKE ?", (prefix + "%",)).fetchall()
+        return [r[0] for r in rows]
+
+    def delete_prefixes(self, prefixes):
+        """Delete every entry whose key starts with one of `prefixes`. Returns the count."""
+        keys = []
+        for p in prefixes:
+            keys.extend(self.keys_with_prefix(p))
+        if not keys:
+            return 0
+        with self._lock, self._conn:
+            self._conn.executemany("DELETE FROM kv WHERE key = ?", [(k,) for k in keys])
+        return len(keys)
+
+    def delete_all(self):
+        """Delete every KV entry (not meta). Returns the count."""
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM kv")
+            return cur.rowcount
+
     # ---------- maintenance ----------
 
     def purge_expired(self, max_age=None):

@@ -1,0 +1,122 @@
+"""X.com (Twitter) media support.
+
+The bot previously relied on cobalt alone for X posts, which means:
+  * video posts went through cobalt (best-effort, "may not be 100% reliable")
+  * photo posts failed outright — yt-dlp's Twitter extractor deliberately
+    raises "No video could be found in this tweet" for photo-only posts.
+
+This module adds:
+  * ``is_x_url`` — tweet/status/post detection
+  * ``x_format()`` — a format string tuned for X's HLS/MP4 variant mix
+  * ``x_photo_urls`` — best-effort photos for photo-only posts (oEmbed
+    thumbnail + the status page's pbs.twimg.com image URLs), used only as a
+    fallback when no video can be extracted. This is explicitly *best
+    effort*: cobalt remains the primary route for X media.
+"""
+
+import logging
+import re
+from urllib.parse import urlparse
+
+import requests
+
+log = logging.getLogger("musics.x_media")
+
+_X_HOSTS = ("x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com",
+            "www.x.com", "www.twitter.com")
+
+# A single tweet status URL (or i/web status); ?s=/#1/truncated variants are fine.
+_X_URL_RE = re.compile(r"^/(?:[\w-]+)/status/(?P<id>\d+)")
+
+
+def is_x_url(url):
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if host not in _X_HOSTS and not any(host.endswith("." + d) for d in _X_HOSTS):
+        return False
+    path = parsed.path or ""
+    return bool(_X_URL_RE.match(path))
+
+
+def tweet_id(url):
+    parsed = urlparse(url or "")
+    m = _X_URL_RE.match(parsed.path or "")
+    return m.group("id") if m else None
+
+
+def x_format(requested=None):
+    """Format string for X/Twitter: prefer a direct 720p MP4, then HLS ≤720p.
+
+    X offers both direct http-* MP4 variants and m3u8 HLS variants; the plain
+    ``bv*+ba`` merge is unsupported for m3u8, so fall back to a single ``b``.
+    """
+    return "bv*[height<=720][ext=mp4][vcodec^=avc1]/b[height<=720][ext=mp4]/b[height<=720]/b"
+
+
+_OEM_URL_RE = re.compile(r"https?://(?:pbs\.twimg\.com|video\.twimg\.com)/[^\s\"'<>]+")
+
+
+def oembed_thumbnail(url, session=None, timeout=15):
+    """One thumbnail via X's oEmbed endpoint (no login, no cookies)."""
+    try:
+        resp = (session or requests.Session()).get(
+            "https://publish.twitter.com/oembed",
+            params={"url": url, "omit_script": "true"},
+            timeout=timeout)
+        data = resp.json()
+        return data.get("thumbnail_url") or None
+    except Exception as e:
+        log.info("X oEmbed failed (%s)", type(e).__name__)
+        return None
+
+
+def status_page_images(url, session=None, timeout=20, max_images=10):
+    """Photo-only posts: scan the status page HTML for twimg image URLs.
+
+    Bounded and best-effort — used only when yt-dlp reports no video formats.
+    """
+    try:
+        page_url = url if "/status/" in url else None
+        if not page_url:
+            return []
+        resp = (session or requests.Session()).get(
+            page_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/json,*/*",
+            },
+            timeout=timeout)
+        html_text = resp.text
+    except Exception as e:
+        log.info("X status page fetch failed (%s)", type(e).__name__)
+        return []
+    candidates = []
+    for m in _OEM_URL_RE.finditer(html_text):
+        u = m.group(0)
+        # og:image / twitter:image within the page; keep images over 100 KB of px
+        if any(x in u for x in ("amplify_video_thumb", "profile_images")):
+            continue
+        candidates.append(u)
+    # dedupe, keep order, drop the tweet avatar/profile images
+    seen = set()
+    out = []
+    for u in candidates:
+        if u in seen or "profile" in u.lower():
+            continue
+        seen.add(u)
+        out.append(u)
+        if len(out) >= max_images:
+            break
+    return out
+
+
+def x_photo_urls(url, session=None):
+    """Best-effort photo URLs for a photo-only X post."""
+    imgs = status_page_images(url, session=session)
+    if imgs:
+        return imgs
+    thumb = oembed_thumbnail(url, session=session)
+    return [thumb] if thumb else []

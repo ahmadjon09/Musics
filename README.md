@@ -56,6 +56,9 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `DB_FILE` | no | Path of the SQLite cache database. Defaults to `/data/musics/cache.db` when `/data` exists (persistent volume), otherwise `cache.db` next to `app.py`. A legacy `CACHE_FILE=*.json` value is mapped to a sibling `.db` file and migrated once. |
 | `YOUTUBE_MUSIC_SEARCH` | no | `1` (default): YouTube results are searched on `music.youtube.com` first (songs only) and ranked so official music releases (Topic/VEVO channels, "official audio/video", lyrics) come first; plain web search is the fallback. Set `0` to search the web directly. |
 | `TG_READ_TIMEOUT` | no | Read timeout in seconds for Telegram Bot API calls (default `25`). pyTelegramBotAPI retries transient errors (`RETRY_ON_ERROR`) 3 times; file uploads use `UPLOAD_TIMEOUT=180` s so a 50 MB file is never cut off mid-transfer. |
+| `ADMIN_IDS` | no | Comma/space separated Telegram user IDs (e.g. `123456789,987654321`) allowed to use the **Admin Panel** in the Mini App: status, logs, broadcast, cache clear, maintenance toggle. Unset = no admin. Keep this private. |
+| `WEBAPP_URL` | no | Public HTTPS URL of the Mini App (e.g. `https://<you>.hf.space/miniapp/`). Set together with `ADMIN_IDS` for the full experience; the bot menu button opens the Mini App automatically when this is set. |
+| `GALLERY_DL_COOKIE_FILE` | no | Optional path to a private Netscape cookie jar used by gallery-dl for Facebook photo downloads (same format/secret rules as `YTDLP_COOKIE_FILE`). Not required for public posts. |
 
 ### SoundCloud login (optional)
 
@@ -189,6 +192,53 @@ yt-dlp alone does not support all image posts. Pinterest image pins also have a 
 YouTube extraction requires a current yt-dlp, its EJS components and a supported Node.js runtime
 (Node 20 or newer); rebuild the Space after updating dependencies. Some posts may still require
 cookies, be private, or be blocked by the source site; a runtime alone cannot bypass those restrictions.
+
+### Mini App & Admin Panel
+
+A mobile-first Mini App is mounted at `/miniapp/` (served by the same Gradio Space, no separate
+hosting). It is the bot's rich interface and its admin dashboard.
+
+- **Music player** — search (SoundCloud + YouTube), tap to play, play / pause / next / prev,
+  a seek bar with elapsed/total time, artwork + metadata, and a history view. Playback streams
+  from the authenticated backend (single-range aware, so seeks work).
+- **Library / history** — recently used tracks, cached `file_id`s and straight playback.
+- **Admin panel** — restricted to the configured `ADMIN_IDS` (Telegram user IDs, comma/space
+  separated, e.g. `123456789,987654321`). Shows live server status (uptime, CPU, memory, threads,
+  active jobs, queue), searches/downloads/errors over time, cache stats and a rolling log tail,
+  plus operational controls: broadcast to all chats, clear the search cache (or the whole cache,
+  with confirmation) and toggle **maintenance mode**.
+- **Maintenance mode** — when enabled, the bot replies with a hold message to every user who is
+  not an admin; admins keep full access (including the toggle that disables it).
+- **Authentication** — every `/api/*` route requires Telegram `initData` (the signature Telegram
+  gives the Mini App), verified server-side with the bot token. Static pages and `/health` are
+  public. Admin routes also re-check the user ID against `ADMIN_IDS`. `ADMIN_IDS` is never
+  exposed to clients; a non-admin user's requests return `403`.
+- **Menu button** — when `WEBAPP_URL` is set, the bot's default menu button opens the Mini App
+  (the URL must be registered with BotFather to be honoured, see below).
+
+**Registration (BotFather):**
+1. `/newapp` (or *Bot → Bot Settings → Menu Button → Web App*) — register the Mini App with the
+   public URL, e.g. `https://<you>.hf.space/miniapp/`.
+2. Set `WEBAPP_URL` to that URL and `ADMIN_IDS` to the comma/space-separated user IDs of the
+   admins. Restart. The menu button now launches the Mini App automatically.
+
+The bot never serves `ADMIN_IDS`, the bot token, or track auth tokens to any client.
+
+### Instagram / Facebook / X media fixes
+
+- **Instagram** — carousels/videos come from the custom `InstagramMediaIE` (original photo slides,
+  up to 30 items). Music use in a post (e.g. Reels) is also detected via the public embed page
+  (`clips_music_attribution_info`), and the detected track is surfaced as a caption under the
+  media (no login required, best-effort).
+- **Facebook** — `story.php` / `permalink.php` / `photo.php` / `posts/<id>` URLs are routed to
+  [gallery-dl](https://github.com/mikf/gallery-dl) (`--dump-json`) for album/photo posts.
+  Reels/videos (`/reel/`, `/watch`, `/videos/`) still go through cobalt/yt-dlp. Photo-only posts
+  no longer fail as "No video formats found". Set `GALLERY_DL_COOKIE_FILE` for logged-in albums.
+- **X / Twitter** — photo-only tweets no longer hard-fail. The bot tries yt-dlp with an X-tuned
+  format string (direct MP4 720p, HLS fallback), and falls back to oEmbed/status-page thumbnails
+  for photo posts. Cobalt remains the primary route for X media.
+- **Pinterest** — image pins (no video formats) use thumbnails via yt-dlp; video pins still
+  download as before.
 
 ### BotFather settings (for inline mode)
 

@@ -8,8 +8,24 @@
   Telegram file_ids and settings survive restarts/rebuilds
 """
 
-# `spaces` must be imported before torch on ZeroGPU.
-import spaces  # noqa: I001
+# `spaces` must be imported before torch on ZeroGPU. Allow local/dev runs without it.
+try:
+    import spaces  # noqa: I001
+except ImportError:
+    import types as _types
+
+    class _GPUMarker:
+        def __call__(self, *args, **kwargs):
+            def deco(fn):
+                return fn
+            return deco
+
+        def __get__(self, obj, objtype=None):
+            return self
+
+    _spaces = _types.ModuleType("spaces")
+    _spaces.GPU = _GPUMarker()
+    spaces = _spaces
 
 import asyncio
 import functools
@@ -49,6 +65,11 @@ from db import SQLiteStore, migrate_legacy_json, read_legacy_json
 from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
 from instagram_media import InstagramMediaIE, is_instagram_post
+from x_media import is_x_url, x_format, x_photo_urls
+from facebook_media import is_facebook_url, is_facebook_video, is_facebook_post, download_facebook_photos, GalleryDlError
+from instagram_music import music_in_post, best_track_in_post
+import status as _bot_status
+from miniapp import build_miniapp_app, parse_admin_ids
 
 try:
     import torch
@@ -120,6 +141,7 @@ YOUTUBE_MUSIC_SEARCH = os.getenv("YOUTUBE_MUSIC_SEARCH", "1").strip().lower() no
 COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
 YTDLP_COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "").strip()
+GALLERY_DL_COOKIE_FILE = os.getenv("GALLERY_DL_COOKIE_FILE", "").strip()
 SOUNDCLOUD_COOKIE = os.getenv("SOUNDCLOUD_COOKIE", "").strip()
 YOUTUBE_SEARCH_ENABLED = os.getenv("YOUTUBE_SEARCH_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 YOUTUBE_PROXY = os.getenv("YOUTUBE_PROXY", "").strip()
@@ -147,6 +169,49 @@ if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
 # file_ids, Shazam results, user language, the SoundCloud client_id). Unlike the
 # old in-memory dict + JSON file, entries survive restarts/rebuilds and all bot
 # worker threads share one consistent store. Schema and indexes: see db.py.
+
+
+
+# ---------- telemetry: status counters, log capture ----------
+
+_bot_status.attach_log_capture()
+
+# ADMIN_IDS (comma/space separated) gates the admin panel + maintenance control.
+ADMIN_IDS = parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
+
+_maintenance = {"on": False}
+
+
+def is_admin(user_id):
+    try:
+        return int(user_id) in ADMIN_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def maintenance_enabled():
+    return bool(_maintenance["on"])
+
+
+def set_maintenance(on):
+    _maintenance["on"] = bool(on)
+    return _maintenance["on"]
+
+
+def _cache_stats():
+    return {"entries": store.count()}
+
+
+def _user_count():
+    """Best-effort count of chats the bot has served (sessions registry)."""
+    with _sessions_lock:
+        return len({cid for cid, _ in _sessions})
+
+
+def _logs(n):
+    return _bot_status.recent_logs(n)
+
 
 store = SQLiteStore(DB_FILE)
 
@@ -892,6 +957,7 @@ def search_tracks(query, limit=SEARCH_LIMIT):
     query = strip_emojis(query)
     if not query or limit <= 0:
         return []
+    _bot_status.add_search()
     if not YOUTUBE_SEARCH_ENABLED:
         return search_soundcloud(query, limit)
     futures = {
@@ -1594,6 +1660,76 @@ def _pinterest_photo(url, opts):
     return None
 
 
+def _x_photo_fallback(url, opts):
+    """Photo-only X posts: yt-dlp finds no video formats; try oEmbed/status-page photos."""
+    if not is_x_url(url):
+        return None
+    try:
+        urls = x_photo_urls(url)
+    except Exception as e:
+        log.info("X photo fallback failed (%s)", type(e).__name__)
+        return None
+    items, seen = [], set()
+    for img_url in urls:
+        if not img_url or img_url in seen:
+            continue
+        seen.add(img_url)
+        try:
+            blob, ctype = fetch_limited(img_url)
+            if not ctype.lower().startswith("image/"):
+                continue
+            ext = _ext(img_url)
+            items.append(media_item("photo", blob, "x." + (ext if ext in PHOTO_EXT else "jpg")))
+            if len(items) >= MAX_CAROUSEL_ITEMS:
+                break
+        except TooBigError:
+            raise
+        except Exception as e:
+            log.info("X photo failed (%s)", type(e).__name__)
+    if not items:
+        return None
+    return {"items": items, "title": None}
+
+
+def _facebook_photo_fallback(url, opts):
+    """Facebook posts with no video formats: gallery-dl returns the photos."""
+    if not is_facebook_post(url):
+        return None
+    cookie_file = GALLERY_DL_COOKIE_FILE or YTDLP_COOKIE_FILE or None
+    try:
+        photo_refs = download_facebook_photos(url, cookie_file=cookie_file, timeout=120)
+    except GalleryDlError as e:
+        log.info("Facebook gallery-dl failed (%s)", e)
+        return None
+    except Exception as e:
+        log.info("Facebook gallery-dl unexpected error (%s)", type(e).__name__)
+        return None
+    items, seen = [], set()
+    for ref in photo_refs:
+        img_url = ref.get("url")
+        if not img_url or img_url in seen:
+            continue
+        seen.add(img_url)
+        try:
+            blob, ctype = fetch_limited(img_url)
+            if not ctype.lower().startswith("image/"):
+                # gallery-dl may return a video url; let yt-dlp handle it
+                continue
+            ext = _ext(ref.get("name") or img_url)
+            if ext not in PHOTO_EXT:
+                ext = "jpg"
+            items.append(media_item("photo", blob, "facebook." + ext))
+            if len(items) >= MAX_CAROUSEL_ITEMS:
+                break
+        except TooBigError:
+            raise
+        except Exception as e:
+            log.info("Facebook photo failed (%s)", type(e).__name__)
+    if not items:
+        return None
+    return {"items": items, "title": None}
+
+
 def _media_ytdlp(url):
     return _with_youtube_proxy(url, lambda proxy: _media_ytdlp_once(url, proxy))
 
@@ -1626,8 +1762,22 @@ def _media_ytdlp_once(url, proxy):
         if is_instagram_post(url):
             # Photos are video-only formats in our adapter; no audio merge needed.
             opts["format"] = "best/bestvideo"
+        if is_x_url(url):
+            # X offers both direct MP4 and m3u8 HLS variants; pyTelegramBotAPI
+            # downloaders need a single direct-mp4-friendly format string.
+            opts["format"] = x_format()
+        if is_facebook_post(url):
+            # Facebook extractor is video-only in yt-dlp; photos/albums are
+            # handled via the gallery-dl fallback below.
+            opts["format"] = "bv*[height<=720][ext=mp4]/b[height<=720][ext=mp4]/b"
         with ytdlp_options_for_url(url, opts) as cookie_opts:
             photo = _pinterest_photo(url, cookie_opts)
+            if photo:
+                return photo
+            photo = _x_photo_fallback(url, cookie_opts)
+            if photo:
+                return photo
+            photo = _facebook_photo_fallback(url, cookie_opts)
             if photo:
                 return photo
             with yt_dlp.YoutubeDL(cookie_opts) as ydl:
@@ -1658,6 +1808,17 @@ def _media_ytdlp_once(url, proxy):
 
 def download_media(url):
     """Download a post. Returns {"items": [{"kind", "data", "name"}], "title"}."""
+    _bot_status.add_request()
+    _bot_status.active_job_inc()
+    try:
+        result = _download_media_inner(url)
+        _bot_status.add_media_download()
+        return result
+    finally:
+        _bot_status.active_job_dec()
+
+
+def _download_media_inner(url):
     cobalt_error = None
     if COBALT_API_URL:
         try:
@@ -1967,6 +2128,7 @@ STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip() or None
 
 class _LogExceptions(telebot.ExceptionHandler):
     def handle(self, exception):
+        _bot_status.add_error(type(exception).__name__)
         log.error("handler error", exc_info=exception)
         return True
 
@@ -2331,9 +2493,7 @@ def upload_track(track, chat_id, reply_markup=None, disable_notification=False):
     msg = with_retry(_send, attempts=2, log_ctx="send_audio")
     if msg.audio:
         cache_set("tgfile2:" + track["url"], msg.audio.file_id)
-    return msg
-    if msg.audio:
-        cache_set("tgfile2:" + track["url"], msg.audio.file_id)
+    _bot_status.add_track_download()
     return msg
 
 
@@ -2596,6 +2756,26 @@ def send_media_items(chat_id, items, key, reply_to):
     return sent
 
 
+def _instagram_music_note(url):
+    """Return an HTML caption for the music used in an Instagram post, or None.
+
+    Bounded (short timeout, best-effort) — the embed page is parsed for
+    clips_music_attribution_info; no login/cookies needed for public posts."""
+    try:
+        track = best_track_in_post(url)
+    except Exception as e:
+        log.info("Instagram music detection failed (%s)", type(e).__name__)
+        return None
+    if not track:
+        return None
+    title = track.get("title")
+    artist = track.get("artist") or ""
+    if not title:
+        return None
+    label = f"🎵 <b>{esc(title)}</b>" + (f" — {esc(artist)}" if artist else "")
+    return label
+
+
 def handle_link(message, url):
     chat_id, reply_to = message.chat.id, message.message_id
     key = media_key(url)
@@ -2627,6 +2807,11 @@ def handle_link(message, url):
     log.info("media %s sent in %.1fs (%d items)", url, time.monotonic() - started, len(sent))
     if sent and all(fid for _, fid in sent):
         cache_set("tgmedia:" + url, sent)
+    # Instagram music attribution: surface the track used in the post.
+    if is_instagram_post(url):
+        note = _instagram_music_note(url)
+        if note:
+            bot.send_message(chat_id, note, reply_parameters=reply_params(reply_to))
 
 
 def _message_video(message):
@@ -2705,6 +2890,22 @@ def help_keyboard():
     return kb
 
 
+def setup_menu_button():
+    """Point the default menu button at the Mini App (when WEBAPP_URL is set).
+
+    The bot's menu button opens the Web App; the URL must be registered with
+    BotFather (`/newapp`) for Telegram to honor it. Failing this is non-fatal.
+    """
+    if not BOT_USERNAME or not WEBAPP_URL:
+        return
+    try:
+        bot.set_chat_menu_button(menu_button=types.MenuButtonWebApp(
+            "Music", types.WebAppInfo(WEBAPP_URL)))
+        log.info("Menu button set to Mini App")
+    except Exception as e:
+        log.warning("Could not set menu button (%s); register the Mini App with BotFather instead", e)
+
+
 def setup_bot_profile():
     """Command menu + description in every language (description only if the owner hasn't set one)."""
     for lang in LANGS:
@@ -2722,6 +2923,25 @@ def setup_bot_profile():
                 bot.set_my_short_description(t("bot_short_description", lang), language_code=code)
         except Exception as e:
             log.warning("could not set bot profile (%s): %s", lang, e)
+
+
+# ---------- maintenance mode ----------
+
+def _maintenance_response(chat_id, user_id):
+    """Send the maintenance hold message unless this user is an admin.
+
+    Returns True when the update should be stopped (maintenance is on and the
+    user is not an admin); otherwise False."""
+    if not maintenance_enabled():
+        return False
+    if is_admin(user_id):
+        return False
+    if chat_id:
+        try:
+            bot.send_message(chat_id, t("maintenance_hold"), link_preview_options=NO_PREVIEW)
+        except Exception:
+            pass
+    return True
 
 
 # ---------- handlers ----------
@@ -2767,6 +2987,8 @@ if bot:
     @localized
     @guarded
     def cmd_search(message):
+        if _maintenance_response(message.chat.id, message.from_user.id):
+            return
         query = message.text.partition(" ")[2].strip()
         if not query:
             bot.reply_to(message, t("search_usage"))
@@ -2815,6 +3037,8 @@ if bot:
     @localized
     @guarded
     def on_text(message):
+        if _maintenance_response(message.chat.id, message.from_user.id):
+            return
         if message.text.startswith("/"):
             bot.reply_to(message, t("unknown_command"))
             return
@@ -2832,6 +3056,9 @@ if bot:
     @localized
     @guarded
     def on_inline(query):
+        if _maintenance_response(0, query.from_user.id):
+            safe_answer_inline(query, [], cache_time=5)
+            return
         text = query.query.strip()
         if len(text) < 2:
             safe_answer_inline(query, [], cache_time=5, button=types.InlineQueryResultsButton(
@@ -2989,6 +3216,7 @@ def run_bot():
             bot_status = f"✅ Telegram bot **@{me.username}** is running."
             log.info("🚀 Bot @%s started (long polling)", me.username)
             SIDE_POOL.submit(setup_bot_profile)
+            SIDE_POOL.submit(setup_menu_button)
             bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True,
                                  allowed_updates=["message", "callback_query", "inline_query",
                                                   "chosen_inline_result"])
@@ -3029,6 +3257,158 @@ PLACEHOLDER_HTML = """
 </div>
 """
 
+
+
+# ---------- Mini App service bag ----------
+
+def _public_track(track):
+    """Sanitized, JSON-safe view used by the Mini App (never leaks tokens)."""
+    if not track:
+        return None
+    return {
+        "id": track.get("id"),
+        "source": track.get("source"),
+        "title": track.get("title") or track.get("name") or "Untitled",
+        "artist": track.get("artist") or "Unknown artist",
+        "duration": int(track.get("duration") or 0),
+        "cover": track.get("cover"),
+        "url": track.get("url"),
+    }
+
+
+def _miniapp_search(query, limit=20):
+    limit = min(30, max(1, int(limit or 20)))
+    tracks = search_tracks(query, limit)
+    return [_public_track(t) for t in tracks if t]
+
+
+def _miniapp_history(limit=8):
+    with _tracks_lock:
+        recent = list(_tracks.values())[-limit:]
+    return [_public_track(t) for t in reversed(recent)]
+
+
+def _miniapp_get_track(tid):
+    try:
+        track = get_track(tid)
+    except Exception as e:
+        log.info("miniapp get_track(%s) failed: %s", tid, e)
+        return None
+    return _public_track(track)
+
+
+def _miniapp_stream_track(tid):
+    track = get_track(tid)
+    data, ext = download_audio(track)
+    cover_job = SIDE_POOL.submit(fetch_cover, track.get("cover"))
+    cover, thumb = cover_job.result()
+    if not data:
+        raise RuntimeError("empty audio")
+    data = tag_audio(data, ext, track, cover)
+    name = safe_filename(f"{track['artist']} - {track['title']}") + "." + ext
+    return {"data": data, "ext": ext, "name": name}
+
+
+def _miniapp_broadcast(text):
+    """Send a message to every chat the bot has sent results to (best-effort)."""
+    if not bot or not text:
+        return {"sent": 0, "failed": 0}
+    with _sessions_lock:
+        chat_ids = {cid for cid, _ in _sessions}
+    sent = failed = 0
+    for cid in chat_ids:
+        try:
+            bot.send_message(cid, text, link_preview_options=NO_PREVIEW)
+            sent += 1
+        except Exception as e:
+            failed += 1
+            log.info("broadcast to %s failed (%s)", cid, type(e).__name__)
+    return {"sent": sent, "failed": failed}
+
+
+_SEARCH_KEY_PREFIXES = ("search7:", "ytsearch6:", "related2:")
+
+
+def _miniapp_cache_clear(scope):
+    scope = scope or "all"
+    if scope == "search":
+        try:
+            deleted = store.delete_prefixes(_SEARCH_KEY_PREFIXES)
+        except Exception as e:
+            log.warning("search cache clear failed: %s", e)
+            deleted = 0
+        return {"deleted": deleted}
+    try:
+        deleted = store.delete_all()
+    except Exception as e:
+        log.warning("cache clear failed: %s", e)
+        deleted = 0
+    return {"deleted": deleted}
+
+
+class MiniAppServices:
+    @property
+    def bot_token(self):
+        return BOT_TOKEN
+
+    @property
+    def bot_username(self):
+        return BOT_USERNAME or ""
+
+    def is_admin(self, user_id):
+        return is_admin(user_id)
+
+    def maintenance(self):
+        return maintenance_enabled()
+
+    def set_maintenance(self, on):
+        return set_maintenance(on)
+
+    def search(self, query, limit=20):
+        return _miniapp_search(query, limit)
+
+    def get_track(self, tid):
+        return _miniapp_get_track(tid)
+
+    def history(self, limit=8):
+        return _miniapp_history(limit)
+
+    def stream_track(self, tid):
+        return _miniapp_stream_track(tid)
+
+    def status_snapshot(self):
+        snap = _bot_status.get_status_snapshot()
+        snap["active_jobs"] = _bot_status.active_jobs()
+        return snap
+
+    def cache_stats(self):
+        return _cache_stats()
+
+    def user_count(self):
+        return _user_count()
+
+    def recent_logs(self, n=60):
+        return _logs(n)
+
+    def broadcast(self, text):
+        return _miniapp_broadcast(text)
+
+    def cache_clear(self, scope):
+        return _miniapp_cache_clear(scope)
+
+
+def _mount_miniapp():
+    try:
+        svc = MiniAppServices()
+        miniapp = build_miniapp_app(svc)
+        demo.app.mount("/miniapp", miniapp, name="miniapp")
+        log.info("Mini App mounted at /miniapp")
+        return miniapp
+    except Exception as e:
+        log.error("Failed to mount Mini App: %s", e)
+        return None
+
+
 with gr.Blocks(title="In deployment") as demo:
     gr.HTML(PLACEHOLDER_HTML)
 
@@ -3037,6 +3417,13 @@ if __name__ == "__main__":
     WARP_MANAGER.start()  # optional, asynchronous, and limited to YouTube yt-dlp requests
     SIDE_POOL.submit(sc_client_id)  # warm up so the first search is fast
     if bot:
-        bot_status = "⏳ Connecting to Telegram…"
         threading.Thread(target=run_bot, daemon=True, name="telegram-bot").start()
-    demo.launch()
+    # Gradio's launch() recreates the app internally (App.create_app) and starts it,
+    # so the Mini App must be mounted onto the final app object once it exists.
+    demo.launch(prevent_thread_lock=True)
+    _mount_miniapp()
+    try:
+        while True:
+            time.sleep(3600)
+    except (KeyboardInterrupt, OSError):
+        pass

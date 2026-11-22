@@ -22,6 +22,9 @@ from unittest.mock import Mock
 from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
 from instagram_media import InstagramMediaIE, is_instagram_post
+from x_media import is_x_url, x_format, x_photo_urls
+from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
+from instagram_music import music_in_post, best_track_in_post
 
 import requests
 import yt_dlp
@@ -277,6 +280,21 @@ class MusicTests(unittest.TestCase):
 
         self.env = {
             'InstagramMediaIE': InstagramMediaIE, 'is_instagram_post': is_instagram_post,
+            'is_x_url': is_x_url, 'x_format': x_format, 'x_photo_urls': Mock(return_value=[]),
+            'is_facebook_post': is_facebook_post, 'is_facebook_url': is_facebook_url,
+            'is_facebook_video': is_facebook_video,
+            'download_facebook_photos': Mock(side_effect=GalleryDlError('not available')),
+            'GalleryDlError': GalleryDlError,
+            'music_in_post': music_in_post, 'best_track_in_post': Mock(return_value=None),
+            '_x_photo_fallback': Mock(return_value=None),
+            '_facebook_photo_fallback': Mock(return_value=None),
+            '_bot_status': SimpleNamespace(
+                add_search=Mock(), add_request=Mock(), add_track_download=Mock(),
+                add_media_download=Mock(), add_error=Mock(), active_job_inc=Mock(),
+                active_job_dec=Mock(), attach_log_capture=Mock(),
+                get_status_snapshot=Mock(return_value={}), active_jobs=Mock(return_value={'current': 0, 'peak': 0}),
+                recent_logs=Mock(return_value=[]),
+            ),
             'MAX_CAROUSEL_ITEMS': 30, 're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
             'subprocess': subprocess, '_probe_duration': lambda path: None,
             'functools': functools, 'html': html, 'types': types, 'requests': requests,
