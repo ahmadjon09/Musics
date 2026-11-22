@@ -37,6 +37,7 @@ from http.cookies import SimpleCookie, CookieError
 import io
 import logging
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -2250,6 +2251,32 @@ def with_effect(send, chat_id, *args, effect=None, **kwargs):
     return send(chat_id, *args, **kwargs)
 
 
+def _send_rich(chat_id, html, reply_markup=None, effect=None, reply_parameters=None,
+               disable_notification=False):
+    """Send a Rich message (Bot API 10.1) with a plain-message fallback.
+
+    Rich messages render headings, collapsible blocks and tables natively. Older
+    servers / old libraries simply fail the send — fall back to the classic path.
+    Returns the Message the user sees (or None on failure).
+    """
+    if is_private(chat_id):
+        try:
+            return with_effect(
+                bot.send_rich_message, chat_id, types.InputRichMessage(html=html),
+                reply_markup=reply_markup, reply_parameters=reply_parameters,
+                disable_notification=disable_notification, effect=effect)
+        except Exception as e:
+            log.info("rich message send failed (%s), falling back to plain", type(e).__name__)
+    try:
+        return bot.send_message(chat_id, html, reply_markup=reply_markup,
+                                reply_parameters=reply_parameters,
+                                disable_notification=disable_notification,
+                                link_preview_options=NO_PREVIEW)
+    except Exception as e:
+        log.info("message send failed (%s)", type(e).__name__)
+        return None
+
+
 def react(chat_id, message_id, emoji):
     try:
         bot.set_message_reaction(chat_id, message_id, [types.ReactionTypeEmoji(emoji)] if emoji else [])
@@ -2277,24 +2304,67 @@ def chat_action(chat_id, action):
         done.set()
 
 
-@contextmanager
-def status_emoji(chat_id, emoji, reply_to=None):
-    """A standalone emoji (🔍 searching / ⌛ downloading) that disappears when the work is done."""
-    msg = None
+def _edit_text_with_rich(chat_id, message_id, html, reply_markup=None):
+    """Edit a text message with a Rich message first (falls back to a plain edit)."""
+    try:
+        bot.edit_message_text(chat_id=chat_id, message_id=message_id,
+                              rich_message=types.InputRichMessage(html=html),
+                              reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+        return True
+    except Exception as e:
+        log.info("rich edit failed (%s), falling back to plain text", type(e).__name__)
+        try:
+            bot.edit_message_text(html, chat_id, message_id,
+                                  reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+            return True
+        except Exception as e2:
+            log.info("text edit failed (%s)", type(e2).__name__)
+            return False
+
+
+class LoadingMessage:
+    """A standalone emoji (🔍 searching / ⌛ downloading) that is EDITED IN PLACE with the final
+    result — the user never sees a "delete + re-send" flicker and the message keeps its position.
+
+    `.edit_text(html, reply_markup=None)` edits a text message (rich first, plain fallback).
+    `.edit_media(media, reply_markup=None)` turns it into the final media message.
+    `.delete()` is only for failures where the content itself failed to send.
+    """
+
+    def __init__(self, chat_id, message_id):
+        self.chat_id = chat_id
+        self.message_id = message_id
+
+    def __bool__(self):
+        return bool(self.message_id)
+
+    def edit_text(self, html, reply_markup=None):
+        return _edit_text_with_rich(self.chat_id, self.message_id, html, reply_markup)
+
+    def edit_media(self, media, reply_markup=None):
+        """Turn the loading message into the final media message. Returns the edited Message or None."""
+        try:
+            return bot.edit_message_media(media, chat_id=self.chat_id,
+                                          message_id=self.message_id, reply_markup=reply_markup)
+        except Exception as e:
+            log.info("loading media edit failed (%s)", type(e).__name__)
+            return None
+
+    def delete(self):
+        try:
+            bot.delete_message(self.chat_id, self.message_id)
+        except Exception:
+            pass
+
+
+def loading_message(chat_id, emoji, reply_to=None):
+    """Send a standalone emoji that the caller edits in place and never deletes."""
     try:
         msg = bot.send_message(chat_id, emoji, disable_notification=True,
-                               reply_parameters=types.ReplyParameters(reply_to, allow_sending_without_reply=True)
-                               if reply_to else None)
+                               reply_parameters=reply_params(reply_to) if reply_to else None)
+        return LoadingMessage(chat_id, msg.message_id)
     except Exception:
-        pass
-    try:
-        yield
-    finally:
-        if msg:
-            try:
-                bot.delete_message(chat_id, msg.message_id)
-            except Exception:
-                pass
+        return None
 
 
 def reply_params(message_id):
@@ -2415,64 +2485,138 @@ def results_page(tracks, page, header=""):
     return "\n".join(lines), kb
 
 
-def send_results(chat_id, tracks, header, effect=None, empty_text=""):
+def _remember_results(chat_id, message_id, tracks, header):
+    try:
+        _remember(chat_id, message_id, tracks, header)
+    except Exception:
+        pass
+
+
+def deliver_results(chat_id, tracks, header, effect=None, empty_text="", loading=None,
+                    reply_parameters=None):
+    """Show the track list — edits the loading message in place when given, else sends new."""
     if not tracks:
-        bot.send_message(chat_id, empty_text)
+        empty = empty_text or t("nothing_found")
+        if loading:
+            if loading.edit_text(empty):
+                return
+        try:
+            bot.send_message(chat_id, empty, reply_parameters=reply_parameters,
+                             link_preview_options=NO_PREVIEW)
+        except Exception as e:
+            log.info("empty results send failed (%s)", type(e).__name__)
         return
     text, kb = results_page(tracks, 1, header)
-    msg = with_effect(bot.send_message, chat_id, text, reply_markup=kb, link_preview_options=NO_PREVIEW,
-                      effect=effect)
-    _remember(chat_id, msg.message_id, tracks, header)
-
-
-def send_search(chat_id, query, header=None, effect=None):
-    header = header or f"🎧 <b>{esc(query)}</b>"
+    if loading:
+        if loading.edit_text(text, kb):
+            _remember_results(chat_id, loading.message_id, tracks, header)
+            return
+        log.info("results in-place edit failed, sending a new message")
     try:
-        with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
-            tracks = search_tracks(query)
+        msg = _send_rich(chat_id, text, kb, effect=effect, reply_parameters=reply_parameters)
+        if msg:
+            _remember_results(chat_id, msg.message_id, tracks, header)
+    except Exception as e:
+        log.info("results send failed (%s)", type(e).__name__)
+
+
+def send_results(chat_id, tracks, header, effect=None, empty_text="", loading=None):
+    return deliver_results(chat_id, tracks, header, effect=effect, empty_text=empty_text,
+                            loading=loading)
+
+
+def send_search(chat_id, query, header=None, effect=None, search_job=None, pre_tracks=None,
+                loading=None, no_loading=False):
+    """Search for tracks and deliver the list.
+
+    `search_job` / `pre_tracks` make the search part happen in parallel with earlier work
+    (e.g. the recognition card) — the job is awaited only here, at delivery time.
+    `loading` is the standalone 🔍 message that is edited into the results;
+    `no_loading=True` (used when a rich draft is streaming progress) disables the emoji.
+    """
+    header = header or f"🎧 <b>{esc(query)}</b>"
+    if loading is None and not no_loading:
+        loading = loading_message(chat_id, "🔍")
+    try:
+        with chat_action(chat_id, "typing"):
+            if pre_tracks is not None:
+                tracks = pre_tracks
+            elif search_job is not None:
+                tracks = (search_job.result(timeout=60) or (None, []))[1] or []
+            else:
+                tracks = search_tracks(query)
     except Exception:
         log.exception("search failed")
-        bot.send_message(chat_id, t("search_failed"))
+        if loading and loading.edit_text(t("search_failed")):
+            return
+        try:
+            bot.send_message(chat_id, t("search_failed"))
+        except Exception:
+            pass
         return
-    send_results(chat_id, tracks, header, effect=effect, empty_text=t("nothing_found", q=esc(query)))
+    deliver_results(chat_id, tracks, header, effect=effect,
+                    empty_text=t("nothing_found", q=esc(query)), loading=loading)
 
 
 def send_similar(chat_id, track_id):
+    loading = loading_message(chat_id, "🔍")
     try:
-        with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
+        with chat_action(chat_id, "typing"):
             base = get_track(track_id)
             tracks = related_tracks(track_id)
     except Exception:
         log.exception("related failed")
-        bot.send_message(chat_id, t("similar_failed"))
+        if loading and loading.edit_text(t("similar_failed")):
+            return
+        try:
+            bot.send_message(chat_id, t("similar_failed"))
+        except Exception:
+            pass
         return
     header = t("similar_header", title=esc(base["title"]), artist=esc(base["artist"]))
-    send_results(chat_id, tracks, header, empty_text=t("similar_none"))
+    deliver_results(chat_id, tracks, header, empty_text=t("similar_none"), loading=loading)
 
 
 def send_lyrics(chat_id, artist="", title="", query="", reply_to=None):
-    with status_emoji(chat_id, "🔍"), chat_action(chat_id, "typing"):
-        found = fetch_lyrics(artist, title, query)
+    loading = loading_message(chat_id, "🔍", reply_to)
+    try:
+        with chat_action(chat_id, "typing"):
+            found = fetch_lyrics(artist, title, query)
+    except Exception:
+        log.exception("lyrics failed")
+        found = None
     if not found:
-        bot.send_message(chat_id, t("lyrics_none"),
-                         reply_parameters=types.ReplyParameters(reply_to, allow_sending_without_reply=True)
-                         if reply_to else None)
+        if loading and loading.edit_text(t("lyrics_none")):
+            return
+        try:
+            bot.send_message(chat_id, t("lyrics_none"),
+                             reply_parameters=reply_params(reply_to))
+        except Exception:
+            pass
         return
     lyrics, artist, title = found
     head = f"📝 <b>{esc(title)}</b> — {esc(artist)}\n"
     body = esc(lyrics)
     if len(body) > 3900 - len(head):
         body = body[: 3900 - len(head)].rsplit("\n", 1)[0] + "\n…"
-    bot.send_message(
-        chat_id, f"{head}<blockquote expandable>{body}</blockquote>",
-        reply_parameters=types.ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
-    )
+    html = f"{head}<blockquote expandable>{body}</blockquote>"
+    if loading:
+        if loading.edit_text(html):
+            return
+    try:
+        bot.send_message(chat_id, html, reply_parameters=reply_params(reply_to))
+    except Exception as e:
+        log.info("lyrics send failed (%s)", type(e).__name__)
 
 
 # ---------- sending audio ----------
 
-def upload_track(track, chat_id, reply_markup=None, disable_notification=False):
-    """Download into RAM and upload to `chat_id`. Returns the sent Message."""
+def upload_track(track, chat_id, reply_markup=None, disable_notification=False, loading=None):
+    """Download into RAM and upload to `chat_id`. Returns the Message the user sees.
+
+    With `loading` given, the ⌛ loading message is edited IN PLACE into the audio message —
+    no redundant delete+send. Falls back to a fresh audio message on any failure.
+    """
     if track["duration"] > MAX_TRACK_SECONDS:
         raise RuntimeError("Track is longer than 20 minutes")
     cover_job = SIDE_POOL.submit(fetch_cover, track.get("cover"))  # in parallel with the audio
@@ -2483,21 +2627,68 @@ def upload_track(track, chat_id, reply_markup=None, disable_notification=False):
         raise RuntimeError("File is larger than 50 MB")
     audio = io.BytesIO(data)  # straight from RAM to Telegram, no disk
     audio.name = safe_filename(f"{track['artist']} - {track['title']}") + "." + ext
-    def _send():
+
+    def _send_fresh():
         audio.seek(0)  # a timed-out attempt leaves the stream at EOF; rewind before retrying
         return bot.send_audio(
             chat_id, audio, title=track["title"], performer=track["artist"],
             duration=track["duration"] or None, thumbnail=thumb, caption=audio_caption(track),
             reply_markup=reply_markup, disable_notification=disable_notification,
             timeout=UPLOAD_TIMEOUT)  # a 50 MB upload must not hit the 30 s default read timeout
-    msg = with_retry(_send, attempts=2, log_ctx="send_audio")
+
+    if loading:
+        try:
+            audio.seek(0)
+            media = types.InputMediaAudio(
+                audio, thumbnail=thumb, caption=audio_caption(track),
+                duration=track["duration"] or None,
+                performer=track["artist"], title=track["title"])
+            msg = loading.edit_media(media, reply_markup=reply_markup)
+            if msg:
+                if msg.audio:
+                    cache_set("tgfile2:" + track["url"], msg.audio.file_id)
+                _bot_status.add_track_download()
+                return msg
+            log.info("in-place audio edit failed, sending a fresh message")
+            loading.delete()
+        except Exception as e:
+            log.info("in-place audio edit failed (%s), sending a fresh message", type(e).__name__)
+            loading.delete()
+
+    msg = with_retry(_send_fresh, attempts=2, log_ctx="send_audio")
     if msg.audio:
         cache_set("tgfile2:" + track["url"], msg.audio.file_id)
     _bot_status.add_track_download()
     return msg
 
 
-def send_track(chat_id, track):
+def send_miniapp_message(chat_id, user_id=None, reply_to=None):
+    """Send a small 'open the Mini App' message with a Web App button (private chats).
+
+    Admins get the Admin Panel button (which opens the Dashboard tab); everyone else gets the
+    player button. Best-effort — Telegram rejects Web App buttons in group chats, so this is
+    skipped there.
+    """
+    if not WEBAPP_URL or not is_private(chat_id):
+        return None
+    admin = is_admin(user_id)
+    text = t("miniapp_admin_hint") if admin else t("miniapp_hint")
+    base = WEBAPP_URL.rstrip("/")
+    url = base + ("/#admin" if admin else "")
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton(
+        t("btn_admin_panel") if admin else t("btn_open_miniapp"),
+        web_app=types.WebAppInfo(url)))
+    try:
+        return bot.send_message(chat_id, text, reply_markup=kb,
+                                reply_parameters=reply_params(reply_to),
+                                link_preview_options=NO_PREVIEW)
+    except Exception as e:
+        log.info("miniapp message send failed (%s)", type(e).__name__)
+        return None
+
+
+def send_track(chat_id, track, user_id=None):
     """Send the track. Returns "ok", "protected" or "error"."""
     kb = audio_keyboard(track)
     cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
@@ -2505,24 +2696,38 @@ def send_track(chat_id, track):
         try:
             bot.send_audio(chat_id, cached_id, caption=audio_caption(track), reply_markup=kb,
                            timeout=UPLOAD_TIMEOUT)
+            send_miniapp_message(chat_id, user_id)
             return "ok"
         except Exception:
             log.info("cached file_id expired, downloading again")
             store.delete("tgfile2:" + track["url"])  # drop the stale id; the re-upload stores a fresh one
 
     started = time.monotonic()
+    loading = loading_message(chat_id, "⌛")
     try:
-        with status_emoji(chat_id, "⌛"), chat_action(chat_id, "upload_document"):
-            upload_track(track, chat_id, reply_markup=kb)
+        with chat_action(chat_id, "upload_document"):
+            upload_track(track, chat_id, reply_markup=kb, loading=loading)
         log.info("sent %s in %.1fs", track["url"], time.monotonic() - started)
+        send_miniapp_message(chat_id, user_id)
         return "ok"
     except ProtectedTrackError as e:
         log.info("protected track %s: %s", track["url"], e)
         mark_protected(track)
+        if loading and loading.edit_text(t("protected_removed")):
+            return "protected"
+        try:
+            bot.send_message(chat_id, t("protected_removed"))
+        except Exception:
+            pass
         return "protected"
     except Exception:
         log.exception("download failed")
-        bot.send_message(chat_id, t("track_failed"))
+        if loading and loading.edit_text(t("track_failed")):
+            return "error"
+        try:
+            bot.send_message(chat_id, t("track_failed"))
+        except Exception:
+            pass
         return "error"
 
 
@@ -2592,19 +2797,50 @@ def shazam_card(result):
     return "\n".join(lines)
 
 
+def stream_draft(chat_id, draft_id, text):
+    """Stream an animated partial rich message (Bot API 10.1). Private chats only.
+
+    Drafts are ephemeral ~30 s previews — they disappear by themselves, so they
+    only carry progress text, never the final content (that goes through a normal message).
+    Returns True when the draft went out.
+    """
+    if not is_private(chat_id) or not draft_id:
+        return False
+    try:
+        bot.send_rich_message_draft(chat_id, draft_id,
+                                    types.InputRichMessage(html=f"<b>{text}</b>"))
+        return True
+    except Exception as e:
+        log.info("rich draft failed (%s)", type(e).__name__)
+        return False
+
+
 def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
     """Shared recognition flow: 🔍 → Shazam → cover card → track list.
+
+    The track search starts in the background the moment Shazam succeeds, so the
+    cover card and the search run in PARALLEL — the results are delivered once both
+    are ready. Private chats get animated rich-message drafts for progress; in
+    groups a durable 🔍 message is edited into the results.
 
     `load_file(path)` writes the audio/video to recognise into `path`.
     `react_on` is the user's message to put reactions on (if any).
     """
     reply = reply_params(reply_to)
+    private = is_private(chat_id)
     cached = cache_get("shazam:" + cache_id)
+    draft_id = None
+    loading = None
     if cached is None:
         if react_on:
             react(chat_id, react_on, "👀")
+        if private:
+            draft_id = random.randint(1, 2 ** 32 - 1)
+            stream_draft(chat_id, draft_id, esc(t("draft_finding")))
+        else:
+            loading = loading_message(chat_id, "🔍", reply_to)
         try:
-            with status_emoji(chat_id, "🔍", reply_to), chat_action(chat_id, "typing"), ram_tempdir() as d:
+            with chat_action(chat_id, "typing"), ram_tempdir() as d:
                 path = os.path.join(d, "input")
                 load_file(path)
                 result = identify(path, use_gpu=BOT_USE_GPU)
@@ -2613,19 +2849,37 @@ def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
             if react_on:
                 react(chat_id, react_on, None)
             text = t(e.key) if isinstance(e, MediaError) else t("identify_failed")
-            bot.send_message(chat_id, text, reply_parameters=reply)
+            if loading and loading.edit_text(text):
+                return
+            try:
+                bot.send_message(chat_id, text, reply_parameters=reply)
+            except Exception:
+                pass
             return
         cached = result or {}
         cache_set("shazam:" + cache_id, cached)
+        if draft_id:
+            stream_draft(chat_id, draft_id, esc(t("draft_searching")))
 
     if not cached:
         if react_on:
             react(chat_id, react_on, "🤔")
-        bot.send_message(chat_id, t("not_recognized"), reply_parameters=reply)
+        if loading and loading.edit_text(t("not_recognized")):
+            return
+        try:
+            bot.send_message(chat_id, t("not_recognized"), reply_parameters=reply)
+        except Exception:
+            pass
         return
 
     if react_on:
         react(chat_id, react_on, "🔥")
+    # Search in the background while the cover card is being sent/rendered.
+    search_job = None
+    try:
+        search_job = SIDE_POOL.submit(search_by_recognition, cached)
+    except Exception as e:
+        log.info("could not start parallel search (%s)", type(e).__name__)
     card = shazam_card(cached)
     try:
         if cached.get("cover"):
@@ -2636,11 +2890,10 @@ def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
     except Exception:
         bot.send_message(chat_id, card)
     # Fallback chain over Artist+Title / Title / ISRC (MusicBrainz): the first
-    # query that actually yields a downloadable file wins.
-    query, _tracks = search_by_recognition(cached)
-    query = query or f"{cached['artist']} {cached['title']}"
-    send_search(chat_id, query,
-                header=f"🎧 <b>{esc(cached['title'])}</b> — {esc(cached['artist'])}")
+    # query that actually yields a downloadable file wins — it runs in parallel.
+    send_search(chat_id, f"{cached['artist']} {cached['title']}",
+                header=f"🎧 <b>{esc(cached['title'])}</b> — {esc(cached['artist'])}",
+                search_job=search_job, loading=loading, no_loading=(draft_id is not None))
 
 
 def telegram_file_loader(file_id):
@@ -2681,6 +2934,22 @@ def _input_file(item):
     f = io.BytesIO(item["data"])
     f.name = item["name"]
     return f
+
+
+def _media_input(item, caption=None):
+    """Build a Telegram InputMedia* for a downloaded media item (edit_message_media path)."""
+    f = io.BytesIO(item["data"])
+    f.name = item.get("name", "file")
+    kind = item["kind"]
+    if kind == "video":
+        return types.InputMediaVideo(f, caption=caption, supports_streaming=True)
+    if kind == "animation":
+        return types.InputMediaAnimation(f, caption=caption)
+    if kind == "audio":
+        return types.InputMediaAudio(f, caption=caption)
+    if kind == "document":
+        return types.InputMediaDocument(f, caption=caption)
+    return types.InputMediaPhoto(f, caption=caption)
 
 
 def _sent_record(msg, fallback_kind):
@@ -2730,13 +2999,18 @@ def _send_group(chat_id, chunk, reply_to, caption):
                 for i, item in enumerate(chunk)]
 
 
-def send_media_items(chat_id, items, key, reply_to):
-    """Send a downloaded post: one video/photo, or a carousel as albums of up to 10."""
+def send_media_items(chat_id, items, key, reply_to, loading=None):
+    """Send a downloaded post: one video/photo, or a carousel as albums of up to 10.
+
+    With `loading` given, the post-music question line is edited into the loading message
+    instead of being posted as a new one. For a single-item download the caller edits the
+    loading message into the media itself (see handle_link).
+    """
     caption = audio_caption()
     visual = [i for i in items if i["kind"] in ("photo", "video", "animation")]
     rest = [i for i in items if i not in visual]
     sent = []
-    if len(visual) == 1:
+    if len(visual) == 1 and len(items) == 1:
         item = visual[0]
         kb = media_keyboard(key) if item["kind"] in ("video", "animation") else None
         sent.append(_send_one(chat_id, item, reply_to, caption, kb))
@@ -2750,7 +3024,10 @@ def send_media_items(chat_id, items, key, reply_to):
                 sent.extend(_send_group(chat_id, chunk, reply_to if first else None, caption if first else None))
         if any(i["kind"] != "photo" for i in visual) or rest:
             # albums can't carry buttons, so they go in a small message below
-            bot.send_message(chat_id, t("post_music_question"), reply_markup=media_keyboard(key))
+            if loading:
+                loading.edit_text(t("post_music_question"), media_keyboard(key))
+            else:
+                bot.send_message(chat_id, t("post_music_question"), reply_markup=media_keyboard(key))
     for item in rest:  # e.g. the sound of a TikTok photo slideshow
         sent.append(_send_one(chat_id, item, None, caption))
     return sent
@@ -2776,8 +3053,9 @@ def _instagram_music_note(url):
     return label
 
 
-def handle_link(message, url):
+def handle_link(message, url, user_id=None):
     chat_id, reply_to = message.chat.id, message.message_id
+    user_id = user_id if user_id is not None else message.from_user.id
     key = media_key(url)
     if not cache_get("media:" + key, ttl=None):
         cache_set("media:" + key, {"url": url, "title": None})
@@ -2786,23 +3064,55 @@ def handle_link(message, url):
     if cached:
         try:
             send_media_items(chat_id, [{"kind": k, "file_id": fid} for k, fid in cached], key, reply_to)
+            send_miniapp_message(chat_id, user_id)
             return
         except Exception as e:
             log.info("cached media expired (%s), downloading again", e)
 
     started = time.monotonic()
+    loading = loading_message(chat_id, "⌛", reply_to)
     try:
-        with status_emoji(chat_id, "⌛", reply_to), chat_action(chat_id, "upload_video"):
+        with chat_action(chat_id, "upload_video"):
             result = download_media(url)
             if result.get("title"):
                 cache_set("media:" + key, {"url": url, "title": result["title"]})
-            sent = send_media_items(chat_id, result["items"], key, reply_to)
+            items = result["items"]
+            single = len(items) == 1 and items[0]["kind"] in ("video", "photo", "animation", "audio")
+            if single:
+                # one post = one message: edit the ⌛ loading message into the media itself
+                item = items[0]
+                kb = media_keyboard(key) if item["kind"] in ("video", "animation") else None
+                msg = loading.edit_media(_media_input(item, caption=audio_caption()), reply_markup=kb) if loading else None
+                if msg:
+                    sent = [_sent_record(msg, item["kind"])]
+                else:
+                    sent = send_media_items(chat_id, items, key, reply_to)
+                    if loading:
+                        loading.delete()
+            else:
+                visual = [i for i in items if i["kind"] in ("photo", "video", "animation")]
+                rest = [i for i in items if i not in visual]
+                needs_question = any(i["kind"] != "photo" for i in visual) or rest
+                sent = send_media_items(chat_id, items, key, reply_to, loading=loading)
+                if loading and not needs_question:
+                    # photos-only album: fold the loading message into a small summary
+                    loading.edit_text(t("items_sent", n=len(sent)))
     except MediaError as e:
-        bot.send_message(chat_id, t(e.key), reply_parameters=reply_params(reply_to))
+        if loading and loading.edit_text(t(e.key)):
+            return
+        try:
+            bot.send_message(chat_id, t(e.key), reply_parameters=reply_params(reply_to))
+        except Exception:
+            pass
         return
     except Exception:
         log.exception("media download failed for %s", url)
-        bot.send_message(chat_id, t("link_failed"), reply_parameters=reply_params(reply_to))
+        if loading and loading.edit_text(t("link_failed")):
+            return
+        try:
+            bot.send_message(chat_id, t("link_failed"), reply_parameters=reply_params(reply_to))
+        except Exception:
+            pass
         return
     log.info("media %s sent in %.1fs (%d items)", url, time.monotonic() - started, len(sent))
     if sent and all(fid for _, fid in sent):
@@ -2812,6 +3122,7 @@ def handle_link(message, url):
         note = _instagram_music_note(url)
         if note:
             bot.send_message(chat_id, note, reply_parameters=reply_params(reply_to))
+    send_miniapp_message(chat_id, user_id)
 
 
 def _message_video(message):
@@ -2836,20 +3147,23 @@ def find_music_in_post(message, key):
     recognize(message.chat.id, message.message_id, media.file_unique_id if media else "post:" + key, load)
 
 
-def send_post_audio(message, key):
+def send_post_audio(message, key, user_id=None):
     """'🎧 Audio' button: the soundtrack of a downloaded video as MP3."""
     chat_id, reply_to = message.chat.id, message.message_id
+    user_id = user_id if user_id is not None else message.from_user.id
     cached_id = cache_get("tgpostaudio:" + key, ttl=None)
     if cached_id:
         try:
             bot.send_audio(chat_id, cached_id, caption=audio_caption(), reply_parameters=reply_params(reply_to))
+            send_miniapp_message(chat_id, user_id)
             return
         except Exception:
             pass
     media = _message_video(message)
     source = cache_get("media:" + key, ttl=None) or {}
+    loading = loading_message(chat_id, "⌛", reply_to)
     try:
-        with status_emoji(chat_id, "⌛", reply_to), chat_action(chat_id, "upload_voice"):
+        with chat_action(chat_id, "upload_voice"):
             if media:
                 data = to_mp3(bot.download_file(bot.get_file(media.file_id).file_path))
             elif source.get("url"):
@@ -2860,17 +3174,42 @@ def send_post_audio(message, key):
                 raise TooBigError()
             audio = io.BytesIO(data)
             audio.name = safe_filename(source.get("title") or f"{BOT_USERNAME or 'audio'} {key[:6]}") + ".mp3"
+            if loading:
+                # edit the ⌛ loading message into the audio itself
+                audio.seek(0)
+                media_obj = types.InputMediaAudio(audio, caption=audio_caption())
+                msg = loading.edit_media(media_obj, reply_markup=None)
+                if msg:
+                    if msg.audio:
+                        cache_set("tgpostaudio:" + key, msg.audio.file_id)
+                    send_miniapp_message(chat_id, user_id)
+                    return
+                log.info("in-place post audio edit failed, sending a fresh message")
+            audio.seek(0)
             msg = bot.send_audio(chat_id, audio, caption=audio_caption(), reply_parameters=reply_params(reply_to),
                                  timeout=UPLOAD_TIMEOUT)
+            if loading:
+                loading.delete()
     except MediaError as e:
-        bot.send_message(chat_id, t(e.key), reply_parameters=reply_params(reply_to))
+        if loading and loading.edit_text(t(e.key)):
+            return
+        try:
+            bot.send_message(chat_id, t(e.key), reply_parameters=reply_params(reply_to))
+        except Exception:
+            pass
         return
     except Exception:
         log.exception("post audio failed")
-        bot.send_message(chat_id, t("post_audio_failed"), reply_parameters=reply_params(reply_to))
+        if loading and loading.edit_text(t("post_audio_failed")):
+            return
+        try:
+            bot.send_message(chat_id, t("post_audio_failed"), reply_parameters=reply_params(reply_to))
+        except Exception:
+            pass
         return
     if msg.audio:
         cache_set("tgpostaudio:" + key, msg.audio.file_id)
+    send_miniapp_message(chat_id, user_id)
 
 
 # ---------- texts ----------
@@ -3046,7 +3385,7 @@ if bot:
             return
         url = find_url(message.text)
         if url:  # a link -> download the video / photos from it
-            handle_link(message, url)
+            handle_link(message, url, user_id=message.from_user.id)
             return
         send_search(message.chat.id, message.text.strip())
 
@@ -3162,7 +3501,7 @@ if bot:
             find_music_in_post(call.message, value)
             return
         if kind == "ma":
-            send_post_audio(call.message, value)
+            send_post_audio(call.message, value, user_id=call.from_user.id)
             return
 
         session = _recall(chat_id, message_id)
@@ -3173,11 +3512,11 @@ if bot:
 
         def redraw(page):
             if not tracks:
-                bot.edit_message_text(header + "\n\n" + t("no_tracks_left"), chat_id, message_id)
+                _edit_text_with_rich(chat_id, message_id, header + "\n\n" + t("no_tracks_left"))
                 return
             text, kb = results_page(tracks, page, header)
             try:
-                bot.edit_message_text(text, chat_id, message_id, reply_markup=kb, link_preview_options=NO_PREVIEW)
+                _edit_text_with_rich(chat_id, message_id, text, kb)
             except apihelper.ApiTelegramException as e:
                 if "message is not modified" not in str(e):
                     raise
@@ -3193,7 +3532,7 @@ if bot:
                 safe_answer_callback(call, t("unknown_track"), show_alert=True)
                 return
             track = tracks[idx]
-            status = send_track(chat_id, track)
+            status = send_track(chat_id, track, user_id=call.from_user.id)
             if status == "protected":
                 # Remove it from the list instead of sending an error message.
                 if track in tracks:
