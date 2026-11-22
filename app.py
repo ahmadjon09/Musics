@@ -118,6 +118,10 @@ SEARCH_CACHE_TTL = 30 * 60
 SEARCH_WAIT_SECONDS = 10
 # Once YouTube has answered, do not let a slow SoundCloud peer hide its results.
 SEARCH_GRACE_SECONDS = 0.5
+# How long the parallel search may run before it is treated as failed, and how often
+# the ephemeral search-phase draft is refreshed while waiting.
+SEARCH_JOB_TIMEOUT_SECONDS = 60
+DRAFT_REFRESH_SECONDS = 5
 SC_SEARCH_PAGES = 3
 UNAVAILABLE_TTL = 60 * 60
 TRACKS_PER_PAGE = 10
@@ -2251,32 +2255,6 @@ def with_effect(send, chat_id, *args, effect=None, **kwargs):
     return send(chat_id, *args, **kwargs)
 
 
-def _send_rich(chat_id, html, reply_markup=None, effect=None, reply_parameters=None,
-               disable_notification=False):
-    """Send a Rich message (Bot API 10.1) with a plain-message fallback.
-
-    Rich messages render headings, collapsible blocks and tables natively. Older
-    servers / old libraries simply fail the send — fall back to the classic path.
-    Returns the Message the user sees (or None on failure).
-    """
-    if is_private(chat_id):
-        try:
-            return with_effect(
-                bot.send_rich_message, chat_id, types.InputRichMessage(html=html),
-                reply_markup=reply_markup, reply_parameters=reply_parameters,
-                disable_notification=disable_notification, effect=effect)
-        except Exception as e:
-            log.info("rich message send failed (%s), falling back to plain", type(e).__name__)
-    try:
-        return bot.send_message(chat_id, html, reply_markup=reply_markup,
-                                reply_parameters=reply_parameters,
-                                disable_notification=disable_notification,
-                                link_preview_options=NO_PREVIEW)
-    except Exception as e:
-        log.info("message send failed (%s)", type(e).__name__)
-        return None
-
-
 def react(chat_id, message_id, emoji):
     try:
         bot.set_message_reaction(chat_id, message_id, [types.ReactionTypeEmoji(emoji)] if emoji else [])
@@ -2304,29 +2282,33 @@ def chat_action(chat_id, action):
         done.set()
 
 
-def _edit_text_with_rich(chat_id, message_id, html, reply_markup=None):
-    """Edit a text message with a Rich message first (falls back to a plain edit)."""
+def _edit_text(chat_id, message_id, html, reply_markup=None):
+    """Edit a text message. Classic HTML parse mode: raw \n line breaks are preserved,
+    which is what the track list and captions are built from.
+
+    Rich messages (Bot API 10.1) are deliberately NOT used here — they render structured
+    blocks and collapse a newline-joined list into one run-on paragraph.
+    """
     try:
-        bot.edit_message_text(chat_id=chat_id, message_id=message_id,
-                              rich_message=types.InputRichMessage(html=html),
+        bot.edit_message_text(html, chat_id, message_id,
                               reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
         return True
-    except Exception as e:
-        log.info("rich edit failed (%s), falling back to plain text", type(e).__name__)
-        try:
-            bot.edit_message_text(html, chat_id, message_id,
-                                  reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+    except apihelper.ApiTelegramException as e:
+        if "message is not modified" in str(e):
             return True
-        except Exception as e2:
-            log.info("text edit failed (%s)", type(e2).__name__)
-            return False
+        log.info("text edit failed (%s)", type(e).__name__)
+        return False
+    except Exception as e:
+        log.info("text edit failed (%s)", type(e).__name__)
+        return False
 
 
 class LoadingMessage:
     """A standalone emoji (🔍 searching / ⌛ downloading) that is EDITED IN PLACE with the final
     result — the user never sees a "delete + re-send" flicker and the message keeps its position.
 
-    `.edit_text(html, reply_markup=None)` edits a text message (rich first, plain fallback).
+    `.edit_text(html, reply_markup=None)` edits a text message in place. Classic HTML only —
+    raw newlines are preserved, which the track list is built from.
     `.edit_media(media, reply_markup=None)` turns it into the final media message.
     `.delete()` is only for failures where the content itself failed to send.
     """
@@ -2339,7 +2321,7 @@ class LoadingMessage:
         return bool(self.message_id)
 
     def edit_text(self, html, reply_markup=None):
-        return _edit_text_with_rich(self.chat_id, self.message_id, html, reply_markup)
+        return _edit_text(self.chat_id, self.message_id, html, reply_markup)
 
     def edit_media(self, media, reply_markup=None):
         """Turn the loading message into the final media message. Returns the edited Message or None."""
@@ -2513,8 +2495,10 @@ def deliver_results(chat_id, tracks, header, effect=None, empty_text="", loading
             return
         log.info("results in-place edit failed, sending a new message")
     try:
-        msg = _send_rich(chat_id, text, kb, effect=effect, reply_parameters=reply_parameters)
-        if msg:
+        msg = with_effect(bot.send_message, chat_id, text, reply_markup=kb,
+                          reply_parameters=reply_parameters,
+                          link_preview_options=NO_PREVIEW, effect=effect)
+        if msg and getattr(msg, "message_id", None):
             _remember_results(chat_id, msg.message_id, tracks, header)
     except Exception as e:
         log.info("results send failed (%s)", type(e).__name__)
@@ -2525,24 +2509,48 @@ def send_results(chat_id, tracks, header, effect=None, empty_text="", loading=No
                             loading=loading)
 
 
+def _await_search(job, chat_id, draft_id, private):
+    """Await a background track search, keeping the ephemeral rich draft fresh while waiting.
+
+    Enforces the same 60 s ceiling as before, refreshing the draft every DRAFT_REFRESH_SECONDS.
+    Raises TimeoutError when the ceiling is exceeded.
+    """
+    deadline = time.monotonic() + SEARCH_JOB_TIMEOUT_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("search job timed out")
+        try:
+            return (job.result(timeout=min(DRAFT_REFRESH_SECONDS, remaining)) or (None, []))[1] or []
+        except TimeoutError:
+            if draft_id and private:
+                stream_draft(chat_id, draft_id, esc(t("draft_searching")))
+
+
 def send_search(chat_id, query, header=None, effect=None, search_job=None, pre_tracks=None,
-                loading=None, no_loading=False):
+                loading=None, no_loading=False, draft_id=None):
     """Search for tracks and deliver the list.
 
     `search_job` / `pre_tracks` make the search part happen in parallel with earlier work
     (e.g. the recognition card) — the job is awaited only here, at delivery time.
     `loading` is the standalone 🔍 message that is edited into the results;
     `no_loading=True` (used when a rich draft is streaming progress) disables the emoji.
+    `draft_id` streams animated rich-message drafts for the search phase in private
+    chats (the recognition flow); in groups/channels nothing is streamed.
     """
     header = header or f"🎧 <b>{esc(query)}</b>"
     if loading is None and not no_loading:
         loading = loading_message(chat_id, "🔍")
+    private = is_private(chat_id)
     try:
         with chat_action(chat_id, "typing"):
+            if draft_id and private:
+                # The search phase has begun — kick off the draft and refresh it while waiting.
+                stream_draft(chat_id, draft_id, esc(t("draft_searching")))
             if pre_tracks is not None:
                 tracks = pre_tracks
             elif search_job is not None:
-                tracks = (search_job.result(timeout=60) or (None, []))[1] or []
+                tracks = _await_search(search_job, chat_id, draft_id, private)
             else:
                 tracks = search_tracks(query)
     except Exception:
@@ -2860,6 +2868,10 @@ def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
         cache_set("shazam:" + cache_id, cached)
         if draft_id:
             stream_draft(chat_id, draft_id, esc(t("draft_searching")))
+    elif private:
+        # Cache hit — no identify phase, but the track search still needs covering
+        # in private chats.
+        draft_id = random.randint(1, 2 ** 32 - 1)
 
     if not cached:
         if react_on:
@@ -2893,7 +2905,8 @@ def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
     # query that actually yields a downloadable file wins — it runs in parallel.
     send_search(chat_id, f"{cached['artist']} {cached['title']}",
                 header=f"🎧 <b>{esc(cached['title'])}</b> — {esc(cached['artist'])}",
-                search_job=search_job, loading=loading, no_loading=(draft_id is not None))
+                search_job=search_job, loading=loading, no_loading=(draft_id is not None),
+                draft_id=draft_id)
 
 
 def telegram_file_loader(file_id):
@@ -3229,6 +3242,57 @@ def help_keyboard():
     return kb
 
 
+def help_rich_html(user_id=None):
+    """The /help body as rich HTML with buttons inside (Bot API 10.3, private chats).
+
+    The same text as the classic help is reused (raw newlines become <br>); the buttons live
+    inside the message body as <tg-button-row> / <tg-button> elements instead of a reply
+    keyboard. The Mini App button (private chats only) mirrors send_miniapp_message — admins
+    get the Admin Panel button, everyone else the player button.
+    """
+    head = help_text().replace("\n", "<br>")
+    rows = [
+        '<tg-button-row align="center">'
+        f'<tg-button type="switch_inline_query_current_chat">{t("btn_try_inline")}</tg-button>'
+        '</tg-button-row>',
+        '<tg-button-row align="center">'
+        f'<tg-button type="switch_inline_query" query="">{t("btn_share_bot")}</tg-button>'
+        f'<tg-button type="callback_data" data="langmenu">{t("btn_language")}</tg-button>'
+        '</tg-button-row>',
+    ]
+    if WEBAPP_URL:
+        admin = is_admin(user_id) if user_id else False
+        url = WEBAPP_URL.rstrip("/") + ("/#admin" if admin else "")
+        btn_text = t("btn_admin_panel") if admin else t("btn_open_miniapp")
+        rows.append(
+            '<tg-button-row align="center">'
+            f'<tg-button type="web_app" style="success" url="{html.escape(url)}">{btn_text}</tg-button>'
+            '</tg-button-row>')
+    return head + "".join(rows)
+
+
+def send_classic_help(chat_id):
+    """The classic keyboard-message help (used in groups/channels and as fallback)."""
+    bot.send_message(chat_id, help_text(), reply_markup=help_keyboard(),
+                     link_preview_options=NO_PREVIEW)
+
+
+def send_rich_help(chat_id, user_id=None):
+    """Send /help as a rich message with buttons inside (private chats).
+
+    Returns the Message on success; False on any rejection so the caller can fall back to
+    the classic keyboard-message help.
+    """
+    if not is_private(chat_id) or not bot:
+        return False
+    try:
+        msg = bot.send_rich_message(chat_id, types.InputRichMessage(html=help_rich_html(user_id)))
+        return msg or False
+    except Exception as e:
+        log.info("rich help failed (%s) — using classic help", type(e).__name__)
+        return False
+
+
 def setup_menu_button():
     """Point the default menu button at the Mini App (when WEBAPP_URL is set).
 
@@ -3319,8 +3383,13 @@ if bot:
     @localized
     @guarded
     def cmd_help(message):
-        bot.send_message(message.chat.id, help_text(), reply_markup=help_keyboard(),
-                         link_preview_options=NO_PREVIEW)
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else None
+        # Private chats get the rich message with buttons inside; anything else (or a
+        # rejected rich send) falls back to the classic keyboard-message help.
+        if send_rich_help(chat_id, user_id):
+            return
+        send_classic_help(chat_id)
 
     @bot.message_handler(commands=["search"])
     @localized
@@ -3512,14 +3581,10 @@ if bot:
 
         def redraw(page):
             if not tracks:
-                _edit_text_with_rich(chat_id, message_id, header + "\n\n" + t("no_tracks_left"))
+                _edit_text(chat_id, message_id, header + "\n\n" + t("no_tracks_left"))
                 return
             text, kb = results_page(tracks, page, header)
-            try:
-                _edit_text_with_rich(chat_id, message_id, text, kb)
-            except apihelper.ApiTelegramException as e:
-                if "message is not modified" not in str(e):
-                    raise
+            _edit_text(chat_id, message_id, text, kb)
 
         if kind == "pg":
             redraw(int(value))

@@ -230,14 +230,24 @@ Web App buttons in groups). Users who are in `ADMIN_IDS` get the Admin Panel but
 which opens the Mini App directly on the Dashboard tab.
 
 **Modern Telegram UX** (Telegram Bot API):
-- **Rich messages** — result/list/lyrics messages are sent as Rich Messages (Bot API 10.1)
-  with a plain-message fallback when the server doesn't support them; the search workflow
-  uses animated **rich message drafts** for progress in private chats.
+- **Streaming drafts** (Bot API 10.1) — the recognition flow streams animated **rich message
+  drafts** for progress in private chats: the identify phase and the search phase alike
+  (the draft is refreshed while the background search is awaited). Drafts are ephemeral ~30 s
+  previews; the final content goes through a normal classic message. Rich messages themselves
+  are deliberately not used for results/lists — they render structured blocks and collapse the
+  newline-joined track list into one run-on paragraph, which is worse than the classic
+  plain-text format.
+- **Rich `/help` message** (Bot API 10.3) — in private chats, `/help` is sent as a rich
+  message with buttons inside the message body (try inline search, share the bot, language,
+  and the Mini App / Admin Panel button), instead of a reply keyboard. In groups/channels, or
+  if Telegram rejects the rich send, the bot falls back to the classic keyboard-message help.
 - **Parallel search** — when the bot recognizes a song (audio/voice/video), the track search
   starts in the background the moment Shazam succeeds, so the cover card and the search run
   in parallel; the results are delivered once both are ready.
-- **Edit-in-place** — the 🔍/⌛ loading message is edited into the final content (results page,
-  lyrics, audio, downloaded media) instead of being deleted and replaced with a new message.
+- **Edit-in-place** — the 🔍/⌛ loading message is edited into the final classic content
+  (results page, lyrics, audio, downloaded media) instead of being deleted and replaced with
+  a new message. The track list itself is classic HTML (raw line breaks preserved, bold,
+  italic, code), identical to the pre-rework format.
 
 ### Instagram / Facebook / X media fixes
 
