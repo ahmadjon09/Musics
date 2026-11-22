@@ -262,6 +262,11 @@ TEXTS = {
         "ru": "Отправьте так: <code>/lyrics Adele Hello</code>\nили ответьте <code>/lyrics</code> на трек.",
         "uz": "Shunday yuboring: <code>/lyrics Adele Hello</code>\nyoki trekka <code>/lyrics</code> deb javob yozing.",
     },
+    "maintenance_hold": {
+        "en": "🛠️ <b>Maintenance in progress</b> — the bot is briefly offline. Please try again soon.",
+        "ru": "🛠️ <b>Техническое обслуживание</b> — бот временно недоступен. Попробуйте позже.",
+        "uz": "🛠️ <b>Texnik xizmat davom etmoqda</b> — bot vaqtincha mavjud emas. Keyinroq urinib ko'ring.",
+    },
     "unknown_command": {
         "en": "Unknown command — see /help",
         "ru": "Неизвестная команда — см. /help",
