@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 from collections import OrderedDict
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as PoolTimeoutError, wait
 from contextlib import contextmanager
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
@@ -21,10 +21,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
-from instagram_media import InstagramMediaIE, is_instagram_post
-from x_media import is_x_url, x_format, x_photo_urls
+from instagram_media import InstagramMediaIE, is_instagram_post, is_instagram_story
+from x_media import is_x_url, x_format, x_format_sort, x_photo_urls
 from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
 from instagram_music import music_in_post, best_track_in_post
+from pinterest_media import is_pinterest_url
+from ranking import rank_results, relevance_score
 
 import requests
 import yt_dlp
@@ -40,13 +42,17 @@ FUNCTIONS = {
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
     'is_music_video', 'music_score', 'youtube_track_from_entry', 'inline_eligible', '_youtube_options',
-    '_search_youtube', '_merge_search_results',
+    '_search_youtube', '_merge_search_results', '_merged_search_key',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
     '_download_audio_ytdlp_once', '_probe_duration', '_probe_bytes_duration', '_check_not_truncated',
     '_fetch_segment', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
     'MediaError', 'TooBigError', '_ext', 'media_kind', 'media_item', '_media_ytdlp', '_media_ytdlp_once',
     '_audio_cobalt', 'download_media_audio', '_media_audio_ytdlp_once',
     '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message', 'with_retry',
+    # per-source media fallbacks (Pinterest / X / Facebook / Instagram Stories)
+    '_source_kind', '_run_source', '_source_video_item', '_media_fallbacks',
+    '_pinterest_video_fallback', '_x_video_fallback', '_facebook_video_fallback',
+    '_instagram_story_fallback', '_SourceTimeout', '_is_timeout_error',
 }
 module = ast.Module(body=[node for node in source.body
                           if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in FUNCTIONS],
@@ -180,13 +186,16 @@ class MusicTests(unittest.TestCase):
         e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
         tracks = e['_search_youtube']('artist song', 5)
         self.assertEqual([t['id'] for t in tracks], ['yt_abcdefghijk'])
-        self.assertTrue(seen_queries[0].startswith('https://music.youtube.com/search?q='))
-        self.assertTrue(seen_queries[-1].startswith('ytsearch'))
-        # with music search disabled, the web search is the first query
+        # Both sources are issued IN PARALLEL: the failing music.youtube.com
+        # source must not hide the plain web search results.
+        self.assertTrue(any(q.startswith('https://music.youtube.com/search?q=') for q in seen_queries))
+        self.assertTrue(any(q.startswith('ytsearch') for q in seen_queries))
+        # with music search disabled only the web search runs
         e['YOUTUBE_MUSIC_SEARCH'] = False
         self.cache.clear()
         seen_queries.clear()
         e['_search_youtube']('artist song', 5)
+        self.assertEqual(len(seen_queries), 1)
         self.assertTrue(seen_queries[0].startswith('ytsearch'))
 
     def test_youtube_search_ranks_music_releases_first(self):
@@ -280,7 +289,13 @@ class MusicTests(unittest.TestCase):
 
         self.env = {
             'InstagramMediaIE': InstagramMediaIE, 'is_instagram_post': is_instagram_post,
-            'is_x_url': is_x_url, 'x_format': x_format, 'x_photo_urls': Mock(return_value=[]),
+            'is_instagram_story': is_instagram_story,
+            'is_x_url': is_x_url, 'x_format': x_format, 'x_format_sort': x_format_sort,
+            'x_photo_urls': Mock(return_value=[]), 'x_video_urls': Mock(return_value=[]),
+            'is_pinterest_url': is_pinterest_url,
+            'pinterest_media_url': Mock(return_value=None),
+            'facebook_video_url': Mock(return_value=None),
+            'story_media_url': Mock(return_value=None),
             'is_facebook_post': is_facebook_post, 'is_facebook_url': is_facebook_url,
             'is_facebook_video': is_facebook_video,
             'download_facebook_photos': Mock(side_effect=GalleryDlError('not available')),
@@ -288,6 +303,13 @@ class MusicTests(unittest.TestCase):
             'music_in_post': music_in_post, 'best_track_in_post': Mock(return_value=None),
             '_x_photo_fallback': Mock(return_value=None),
             '_facebook_photo_fallback': Mock(return_value=None),
+            '_pinterest_photo': Mock(return_value=None),
+            'rank_results': rank_results, 'relevance_score': relevance_score,
+            'fetch_limited': Mock(return_value=(b'video-bytes', 'video/mp4')),
+            'ThreadPoolExecutor': ThreadPoolExecutor, 'PoolTimeoutError': PoolTimeoutError,
+            'MEDIA_POOL': self.pool,
+            'SOURCE_TIMEOUTS': {'pinterest': 45, 'x': 45, 'facebook': 60,
+                                'instagram': 45, 'default': 60},
             '_bot_status': SimpleNamespace(
                 add_search=Mock(), add_request=Mock(), add_track_download=Mock(),
                 add_media_download=Mock(), add_error=Mock(), active_job_inc=Mock(),
@@ -569,10 +591,14 @@ class MusicTests(unittest.TestCase):
         self.assertTrue(any(key.startswith('ytsearch6:') for key in self.cache))
         self.assertEqual(ydl_factory.call_args.args[0]['extract_flat'], 'in_playlist')
         self.assertEqual(ydl_factory.call_args.args[0]['retries'], 0)
-        self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch'))
-        self.assertFalse(extractor.extract_info.call_args.kwargs['process'])
+        # music.youtube.com and ytsearch run in parallel — each query is issued
+        # exactly once through its own YoutubeDL instance.
+        self.assertEqual(ydl_factory.call_count, 2)
+        urls = [call.args[0] for call in extractor.extract_info.call_args_list]
+        self.assertTrue(any(u.startswith('ytsearch') for u in urls), urls)
+        self.assertTrue(all(call.kwargs['process'] is False for call in extractor.extract_info.call_args_list))
         self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
-        self.assertEqual(ydl_factory.call_count, 1)
+        self.assertEqual(ydl_factory.call_count, 2)  # second call is a cache hit
 
     def test_youtube_search_uses_a_small_metadata_overfetch_buffer(self):
         e = self.env
@@ -584,7 +610,8 @@ class MusicTests(unittest.TestCase):
         e['yt_dlp'] = SimpleNamespace(YoutubeDL=ydl_factory)
         e['_search_youtube']('artist song', 30)
         self.assertEqual(ydl_factory.call_args.args[0]['playlistend'], 35)
-        self.assertTrue(extractor.extract_info.call_args.args[0].startswith('ytsearch35:'))
+        urls = [call.args[0] for call in extractor.extract_info.call_args_list]
+        self.assertTrue(any(u.startswith('ytsearch35:') for u in urls), urls)
 
     def test_youtube_search_stops_flat_generator_after_enough_tracks(self):
         e = self.env
@@ -596,15 +623,21 @@ class MusicTests(unittest.TestCase):
         extractor = Mock()
         extractor.__enter__ = Mock(return_value=extractor)
         extractor.__exit__ = Mock(return_value=False)
-        extractor.extract_info.return_value = {'entries': entries()}
+        # Each parallel query gets its own lazy generator (yt-dlp generators
+        # are single-use and must not be shared across threads).
+        extractor.extract_info.side_effect = lambda *a, **k: {'entries': entries()}
         e['yt_dlp'] = SimpleNamespace(YoutubeDL=Mock(return_value=extractor))
         tracks = e['_search_youtube']('artist song', 1)
         self.assertEqual([track['id'] for track in tracks], ['yt_abcdefghijk'])
-        self.assertEqual(consumed, ['abcdefghijk'])
-        self.assertFalse(extractor.extract_info.call_args.kwargs['process'])
+        # one entry consumed per query, then the generator is closed
+        self.assertEqual(consumed, ['abcdefghijk', 'abcdefghijk'])
+        self.assertTrue(all(call.kwargs['process'] is False for call in extractor.extract_info.call_args_list))
 
     def test_merge_and_provider_failure_do_not_hide_other_results(self):
         e = self.env
+        # This test is about the provider interleave — ranking is covered by
+        # test_ranking.py, so keep the merge order intact here.
+        e['rank_results'] = lambda query, tracks: tracks
         sc = e['_tracks_from_collection']([api_track(1), api_track(2), api_track(3)])
         yt = [e['youtube_track_from_entry'](youtube_entry()),
               e['youtube_track_from_entry'](youtube_entry('12345678901'))]
@@ -612,11 +645,16 @@ class MusicTests(unittest.TestCase):
         e['_search_youtube'] = Mock(return_value=yt)
         found = e['search_tracks']('song', limit=5)
         self.assertEqual([t['id'] for t in found], ['1', '2', 'yt_abcdefghijk', '3', 'yt_12345678901'])
+        # every scenario below uses a different provider mix — drop the merged
+        # search cache so each sub-case really re-runs the providers
+        self.cache.clear()
         e['search_soundcloud'] = Mock(side_effect=RuntimeError('offline'))
         self.assertEqual([t['id'] for t in e['search_tracks']('song')], ['yt_abcdefghijk', 'yt_12345678901'])
+        self.cache.clear()
         e['search_soundcloud'] = Mock(return_value=sc)
         e['_search_youtube'] = Mock(side_effect=RuntimeError('offline'))
         self.assertEqual([t['id'] for t in e['search_tracks']('song')], ['1', '2', '3'])
+        self.cache.clear()
         e['search_soundcloud'] = Mock(side_effect=RuntimeError('offline'))
         with self.assertRaises(RuntimeError):
             e['search_tracks']('song')
@@ -640,6 +678,7 @@ class MusicTests(unittest.TestCase):
 
     def test_fast_soundcloud_does_not_drop_delayed_youtube_results(self):
         e = self.env
+        e['rank_results'] = lambda query, tracks: tracks  # assert the provider interleave
         soundcloud = e['_tracks_from_collection']([api_track(1)])[0]
         youtube = e['youtube_track_from_entry'](youtube_entry())
         e['SEARCH_WAIT_SECONDS'] = 1
@@ -997,15 +1036,21 @@ class MusicTests(unittest.TestCase):
         e['yt_dlp'] = SimpleNamespace(YoutubeDL=FakeYoutubeDL, utils=yt_dlp.utils)
         tracks = e['_search_youtube']('artist song', 5)
         self.assertEqual(tracks[0]['id'], 'yt_abcdefghijk')
-        self.assertEqual([opts['proxy'] for opts in seen], ['socks5h://127.0.0.1:1080', ''])
-        self.assertEqual(seen[0]['socket_timeout'], 4)
-        self.assertIs(seen[0]['logger'], e['_YTDLP_PROXY_LOGGER'])
-        self.assertNotIn('logger', seen[1])
+        # Both queries run in parallel on the proxy route (both fail), then both
+        # retry direct — two YoutubeDL instances per route.
+        proxied = [opts for opts in seen if opts.get('proxy')]
+        direct = [opts for opts in seen if not opts.get('proxy')]
+        self.assertEqual(len(proxied), 2)
+        self.assertEqual(len(direct), 2)
+        self.assertTrue(all(opts['socket_timeout'] == 4 for opts in proxied))
+        self.assertTrue(all(opts['logger'] is e['_YTDLP_PROXY_LOGGER'] for opts in proxied))
+        self.assertTrue(all('logger' not in opts for opts in direct))
         self.assertEqual(e['_search_youtube']('artist song', 5), tracks)
-        self.assertEqual(len(seen), 2)  # cached on the same route
+        self.assertEqual(len(seen), 4)  # cached on the same route
         e['YOUTUBE_PROXY'] = ''
         e['_search_youtube']('artist song', 5)
-        self.assertNotIn('proxy', seen[-1])  # changing routes invalidates the search cache
+        # changing routes invalidates the search cache — no proxy on the new route
+        self.assertTrue(all('proxy' not in opts for opts in seen[-2:]))
 
     def test_youtube_download_fallback_starts_fresh_and_prefers_native_hls(self):
         e = self.env

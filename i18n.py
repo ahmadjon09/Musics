@@ -61,6 +61,12 @@ TEXTS = {
     "btn_share_bot": {"en": "↗ Share the bot", "ru": "↗ Поделиться ботом", "uz": "↗ Botni ulashish"},
     "btn_language": {"en": "🌐 Language", "ru": "🌐 Язык", "uz": "🌐 Til"},
     "btn_load_audio": {"en": "▶ Load audio", "ru": "▶ Загрузить аудио", "uz": "▶ Audioni yuklash"},
+    # /help inline section buttons
+    "btn_help_search": {"en": "🔎 Music search", "ru": "🔎 Поиск музыки", "uz": "🔎 Musiqa qidirish"},
+    "btn_help_download": {"en": "📥 Video/Story download", "ru": "📥 Скачать видео/историю", "uz": "📥 Video/Story yuklash"},
+    "btn_help_commands": {"en": "📋 Commands", "ru": "📋 Команды", "uz": "📋 Buyruqlar"},
+    "btn_help_support": {"en": "💬 Help & support", "ru": "💬 Помощь и поддержка", "uz": "💬 Yordam va qo'llab-quvvatlash"},
+    "btn_help_back": {"en": "◀ Back", "ru": "◀ Назад", "uz": "◀ Orqaga"},
 
     # ---------- search / lists ----------
     "nothing_found": {
@@ -249,6 +255,19 @@ TEXTS = {
         "en": "This post is too old — send the link again.",
         "ru": "Пост устарел — отправьте ссылку ещё раз.",
         "uz": "Post eskirgan — havolani qayta yuboring.",
+    },
+    "err_timeout": {
+        "en": "The site took too long to respond — try the link again in a moment.",
+        "ru": "Сайт слишком долго не отвечал — попробуйте ссылку ещё раз через минуту.",
+        "uz": "Sayt javob berishda juda sekin bo'ldi — havolani bir daqiqadan so'ng qayta urinib ko'ring.",
+    },
+    "err_story_login": {
+        "en": "Instagram Stories need a logged-in session. Add your cookies "
+              "(YTDLP_COOKIE_FILE secret) or send a public post/reel link instead.",
+        "ru": "Instagram Stories требуют входа в аккаунт. Добавьте cookies "
+              "(секрет YTDLP_COOKIE_FILE) или отправьте ссылку на публичный пост/reel.",
+        "uz": "Instagram Story'lar akkauntga kirishni talab qiladi. Cookie'larni qo'shing "
+              "(YTDLP_COOKIE_FILE secret) yoki ommaviy post/reel havolasini yuboring.",
     },
 
     # ---------- commands ----------
@@ -439,5 +458,146 @@ TEXTS = {
               "• Avval olingan treklar va havolalar darhol keladi\n"
               "• Botlar 50 MB gacha fayl yubora oladi, shuning uchun uzun videolar pastroq sifatda keladi\n"
               "• Yuborib bo'lmaydigan himoyalangan treklar avtomatik yashiriladi</blockquote>",
+    },
+
+    # ---------- /help inline sections (callback buttons) ----------
+    "help_menu": {
+        "en": "<b>📖 Help</b>\n\n"
+              "Pick a section below:\n"
+              "🔎 <b>Music search</b> — find songs, lyrics, recognition\n"
+              "📥 <b>Video/Story download</b> — TikTok, Instagram, X, Facebook, Pinterest…\n"
+              "📋 <b>Commands</b> — all bot commands and inline mode\n"
+              "💬 <b>Help &amp; support</b> — tips and troubleshooting\n\n"
+              "Or just send me a <b>song name</b> to search.",
+        "ru": "<b>📖 Помощь</b>\n\n"
+              "Выбери раздел ниже:\n"
+              "🔎 <b>Поиск музыки</b> — песни, тексты, распознавание\n"
+              "📥 <b>Видео/истории</b> — TikTok, Instagram, X, Facebook, Pinterest…\n"
+              "📋 <b>Команды</b> — все команды и inline-режим\n"
+              "💬 <b>Помощь</b> — советы и решение проблем\n\n"
+              "Или просто пришли мне <b>название песни</b>.",
+        "uz": "<b>📖 Yordam</b>\n\n"
+              "Quyidagi bo'limni tanlang:\n"
+              "🔎 <b>Musiqa qidirish</b> — qo'shiqlar, matnlar, aniqlash\n"
+              "📥 <b>Video/Story yuklash</b> — TikTok, Instagram, X, Facebook, Pinterest…\n"
+              "📋 <b>Buyruqlar</b> — barcha buyruqlar va inline rejim\n"
+              "💬 <b>Yordam</b> — maslahatlar va muammolar yechimi\n\n"
+              "Yoki menga <b>qo'shiq nomini</b> yuboring.",
+    },
+    "help_body_search": {
+        "en": "<b>🔎 Music search</b>\n\n"
+              "• Send a <b>song or artist name</b> — or use /search <i>query</i>\n"
+              "• Tap a number to get the track with cover art\n"
+              "• Under every track: <b>Lyrics</b>, <b>Similar</b>, <b>Share</b>\n"
+              "• Send a <b>voice message</b>, audio file or video — I'll recognise the song\n\n"
+              "<b>Tips</b>\n"
+              "• Artist + title gives the most accurate results: <i>Adele Hello</i>\n"
+              "• Exact matches are always shown first; remixes/slowed versions only when asked\n"
+              "• Tap a duration to copy it\n"
+              "• For recognition, 5–15 seconds of clear sound is enough",
+        "ru": "<b>🔎 Поиск музыки</b>\n\n"
+              "• Отправь <b>название песни или исполнителя</b> — или /search <i>запрос</i>\n"
+              "• Нажми на номер, чтобы получить трек с обложкой\n"
+              "• Под каждым треком: <b>Текст</b>, <b>Похожие</b>, <b>Поделиться</b>\n"
+              "• Отправь <b>голосовое</b>, аудиофайл или видео — я распознаю песню\n\n"
+              "<b>Советы</b>\n"
+              "• Исполнитель + название дают самый точный результат: <i>Adele Hello</i>\n"
+              "• Точные совпадения всегда первыми; ремиксы/slowed — только по запросу\n"
+              "• Нажми на длительность, чтобы скопировать её\n"
+              "• Для распознавания хватит 5–15 секунд чистого звука",
+        "uz": "<b>🔎 Musiqa qidirish</b>\n\n"
+              "• <b>Qo'shiq yoki ijrochi nomini</b> yuboring — yoki /search <i>so'rov</i>\n"
+              "• Trekni muqovasi bilan olish uchun raqamni bosing\n"
+              "• Har bir trek ostida: <b>Matn</b>, <b>O'xshash</b>, <b>Ulashish</b>\n"
+              "• <b>Ovozli xabar</b>, audio fayl yoki video yuboring — qo'shiqni aniqlayman\n\n"
+              "<b>Maslahatlar</b>\n"
+              "• Ijrochi + nom eng aniq natija beradi: <i>Adele Hello</i>\n"
+              "• Aniq mos keladigan treklar doimo birinchi bo'ladi; remix/slowed faqat so'ralsa\n"
+              "• Davomiylikni nusxalash uchun ustiga bosing\n"
+              "• Aniqlash uchun 5–15 soniya tiniq ovoz yetarli",
+    },
+    "help_body_download": {
+        "en": "<b>📥 Video/Story download</b>\n\n"
+              "Send a link from <b>TikTok, Instagram</b> (posts, Reels, <b>Stories</b>), "
+              "<b>YouTube, X/Twitter, Facebook</b> (videos &amp; Reels), <b>Pinterest</b>, "
+              "Reddit, VK… — I send the video, photos or the whole carousel.\n\n"
+              "Under a video: <b>🎵 Find the music</b> — the song playing in it, "
+              "<b>🎧 Audio</b> — the sound as MP3.\n\n"
+              "<b>Notes</b>\n"
+              "• X posts download the best bitrate within 720p; Pinterest picks the pin's MP4/m3u8\n"
+              "• Instagram Stories and some posts need login cookies (YTDLP_COOKIE_FILE)\n"
+              "• Files are capped at 50 MB, so very long videos come in lower quality\n"
+              "• Already-sent links come back instantly from the cache",
+        "ru": "<b>📥 Скачать видео/историю</b>\n\n"
+              "Отправь ссылку из <b>TikTok, Instagram</b> (посты, Reels, <b>Stories</b>), "
+              "<b>YouTube, X/Twitter, Facebook</b> (видео и Reels), <b>Pinterest</b>, "
+              "Reddit, VK… — пришлю видео, фото или всю карусель.\n\n"
+              "Под видео: <b>🎵 Найти музыку</b> — что за песня играет, "
+              "<b>🎧 Аудио</b> — звук в MP3.\n\n"
+              "<b>Примечания</b>\n"
+              "• Для X выбирается лучший bitrate до 720p; для Pinterest — MP4/m3u8 пина\n"
+              "• Instagram Stories и часть постов требуют cookies (YTDLP_COOKIE_FILE)\n"
+              "• Файлы ограничены 50 МБ, поэтому очень длинные видео идут в меньшем качестве\n"
+              "• Уже отправленные ссылки приходят мгновенно из кэша",
+        "uz": "<b>📥 Video/Story yuklash</b>\n\n"
+              "<b>TikTok, Instagram</b> (postlar, Reels, <b>Stories</b>), <b>YouTube, "
+              "X/Twitter, Facebook</b> (video va Reels), <b>Pinterest</b>, Reddit, VK… "
+              "havolasini yuboring — video, rasm yoki butun karuselni yuboraman.\n\n"
+              "Video ostida: <b>🎵 Musiqani topish</b> — qaysi qo'shiq yangrayapti, "
+              "<b>🎧 Audio</b> — ovozi MP3 da.\n\n"
+              "<b>Eslatmalar</b>\n"
+              "• X postlarda 720p gacha eng yuqori bitrate tanlanadi; Pinterest'da pin MP4/m3u8 si\n"
+              "• Instagram Story va ba'zi postlar uchun cookie kerak (YTDLP_COOKIE_FILE)\n"
+              "• Fayllar 50 MB bilan cheklangan, shuning uchun juda uzun videolar pastroq sifatda\n"
+              "• Yuborilgan havolalar keshdan darhol keladi",
+    },
+    "help_body_commands": {
+        "en": "<b>📋 Commands</b>\n\n"
+              "/search <i>query</i> — find music\n"
+              "/lyrics <i>song</i> — get lyrics\n"
+              "/lang — change language\n"
+              "/help — this menu\n\n"
+              "<b>💬 Inline mode</b>\n"
+              "In any chat type <code>{me} song name</code> and pick a track — "
+              "it's sent right there, no need to leave the conversation.",
+        "ru": "<b>📋 Команды</b>\n\n"
+              "/search <i>запрос</i> — найти музыку\n"
+              "/lyrics <i>песня</i> — текст песни\n"
+              "/lang — сменить язык\n"
+              "/help — это меню\n\n"
+              "<b>💬 Inline-режим</b>\n"
+              "В любом чате напиши <code>{me} название песни</code> и выбери трек — "
+              "он отправится прямо туда, не выходя из переписки.",
+        "uz": "<b>📋 Buyruqlar</b>\n\n"
+              "/search <i>so'rov</i> — musiqa qidirish\n"
+              "/lyrics <i>qo'shiq</i> — qo'shiq matni\n"
+              "/lang — tilni o'zgartirish\n"
+              "/help — shu menyu\n\n"
+              "<b>💬 Inline rejim</b>\n"
+              "Istalgan chatda <code>{me} qo'shiq nomi</code> deb yozing va trekni tanlang — "
+              "u suhbatdan chiqmasdan o'sha yerga yuboriladi.",
+    },
+    "help_body_support": {
+        "en": "<b>💬 Help &amp; support</b>\n\n"
+              "• Tracks and links you've already received come back instantly (cached in the database)\n"
+              "• Protected tracks that can't be sent are hidden automatically\n"
+              "• Bots can send files up to 50 MB\n"
+              "• Use the 🌐 <b>Language</b> button to switch uz/ru/en any time\n\n"
+              "Something not working? Send the failing link or a short description — "
+              "the Mini App admin panel shows live status and logs.",
+        "ru": "<b>💬 Помощь и поддержка</b>\n\n"
+              "• Уже полученные треки и ссылки приходят мгновенно (кэш в базе)\n"
+              "• Защищённые треки, которые нельзя отправить, скрываются автоматически\n"
+              "• Боты могут отправлять файлы до 50 МБ\n"
+              "• Кнопка 🌐 <b>Язык</b> переключает uz/ru/en в любой момент\n\n"
+              "Что-то не работает? Пришли нерабочую ссылку или короткое описание — "
+              "в админ-панели Mini App видны статус и логи.",
+        "uz": "<b>💬 Yordam va qo'llab-quvvatlash</b>\n\n"
+              "• Avval olingan treklar va havolalar bazadagi keshdan darhol keladi\n"
+              "• Yuborib bo'lmaydigan himoyalangan treklar avtomatik yashiriladi\n"
+              "• Botlar 50 MB gacha fayl yubora oladi\n"
+              "• 🌐 <b>Til</b> tugmasi bilan istalgan vaqtda uz/ru/en o'zgartiriladi\n\n"
+              "Ishlamayaptimi? Ishlamayotgan havolani yoki qisqa tavsif yuboring — "
+              "Mini App admin panelida holat va loglar ko'rinadi.",
     },
 }
