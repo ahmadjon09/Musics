@@ -72,7 +72,7 @@ from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post
                             download_facebook_photos, facebook_video_url, GalleryDlError)
 from pinterest_media import is_pinterest_url, pinterest_media_url
 from instagram_music import music_in_post, best_track_in_post
-from ranking import rank_results, relevance_score
+from ranking import rank_results, relevance_score, prefer_provider, pin_exact_match
 import status as _bot_status
 from miniapp import build_miniapp_app, parse_admin_ids
 
@@ -999,6 +999,15 @@ def _merged_search_key(query, limit):
     return f"searchm:{soundcloud_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
 
 
+def _order_search_results(query, tracks):
+    """Final order of a merged result list: relevance first, then the
+    SoundCloud-first provider priority (YouTube is the fallback), then the
+    exact query match pinned inside the top-3. Used by search_tracks on every
+    path — fresh searches and the merged-cache fast path — so the order is
+    identical however the answer was produced."""
+    return pin_exact_match(query, prefer_provider(rank_results(query, tracks)))
+
+
 def search_tracks(query, limit=SEARCH_LIMIT):
     query = strip_emojis(query)
     if not query or limit <= 0:
@@ -1010,9 +1019,9 @@ def search_tracks(query, limit=SEARCH_LIMIT):
     if cached:
         available = [track for track in cached if is_downloadable(track)][:limit]
         if available:
-            return remember_tracks(rank_results(query, available))
+            return remember_tracks(_order_search_results(query, available))
     if not YOUTUBE_SEARCH_ENABLED:
-        tracks = rank_results(query, remember_tracks(search_soundcloud(query, limit)))
+        tracks = _order_search_results(query, remember_tracks(search_soundcloud(query, limit)))
         if tracks:
             cache_set(_merged_search_key(query, limit), tracks)
         return tracks
@@ -1064,9 +1073,9 @@ def search_tracks(query, limit=SEARCH_LIMIT):
     tracks = _merge_search_results(results.get("soundcloud", []), results.get("youtube", []), limit)
     if not successes or (not tracks and successes < len(futures)):
         raise RuntimeError("Music search unavailable or incomplete")
-    # Relevance ranking: exact query matches (title / artist+title) first,
-    # unrequested remix/slowed/live variants pushed below the originals.
-    tracks = rank_results(query, remember_tracks(tracks))
+    # Relevance ranking, then SoundCloud-first provider order (YouTube is the
+    # fallback), then the exact query match pinned into the top-3.
+    tracks = _order_search_results(query, remember_tracks(tracks))
     if tracks:
         cache_set(_merged_search_key(query, limit), tracks)
     return tracks
@@ -2386,9 +2395,24 @@ STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip() or None
 
 class _LogExceptions(telebot.ExceptionHandler):
     def handle(self, exception):
+        result = getattr(exception, "result_json", None)
+        if isinstance(result, dict) and result.get("error_code") == 409:
+            # Another getUpdates consumer (old replica / second process) owns
+            # the bot right now. Return False so the polling loop STOPS instead
+            # of retrying Telegram every 0.25 s and spamming the log; run_bot
+            # sees _POLL_CONFLICT, closes all connections and backs off.
+            _POLL_CONFLICT.set()
+            log.warning("Telegram 409 Conflict: another getUpdates instance is running — "
+                        "stopping this poller for a clean restart")
+            return False
         _bot_status.add_error(type(exception).__name__)
         log.error("handler error", exc_info=exception)
         return True
+
+
+# Set by _LogExceptions.handle(409): the poller was stopped because a second
+# getUpdates instance is running. run_bot checks and clears it after polling.
+_POLL_CONFLICT = threading.Event()
 
 
 bot = (telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16, exception_handler=_LogExceptions())
@@ -3918,15 +3942,52 @@ if bot:
                 safe_answer_callback(call, t("protected_removed"), show_alert=True)
 
 
+def _close_all_connections():
+    """Close every Telegram connection this process may hold.
+
+    Called before each polling attempt and whenever Telegram answers 409
+    Conflict: a stale long-poll getUpdates loop, a leftover webhook or a
+    keep-alive HTTP session from a previous attempt is what makes Telegram
+    answer 409 ("terminated by other getUpdates request; make sure that only
+    one bot instance is running"), so a restart must start from a clean slate.
+    """
+    if bot is None:
+        return
+    try:
+        bot.stop_polling()
+    except Exception:
+        log.debug("stop_polling failed", exc_info=True)
+    try:
+        # stop_polling() latches a private flag telebot checks on the next
+        # infinity_polling() entry — re-arm it so the restart can poll again.
+        bot._TeleBot__stop_polling.clear()
+    except Exception:
+        pass
+    try:
+        # Drop any webhook and the pending-updates backlog (a webhook left by
+        # a previous deployment also answers getUpdates with 409 Conflict).
+        with_retry(lambda: bot.delete_webhook(drop_pending_updates=True),
+                   attempts=2, log_ctx="deleteWebhook")
+    except Exception:
+        log.debug("delete_webhook failed", exc_info=True)
+    try:
+        # Close the shared keep-alive HTTP session to api.telegram.org so no
+        # socket from the previous attempt can outlive this restart.
+        previous = apihelper._get_req_session()
+        apihelper._get_req_session(reset=True)
+        previous.close()
+    except Exception:
+        pass
+
+
 def run_bot():
     global bot_status, BOT_USERNAME
     while True:
         try:
-            # Drop any webhook left by a previous deployment, otherwise
-            # getUpdates answers 409 Conflict ("terminated by other getUpdates
-            # request; make sure that only one bot instance is running").
-            with_retry(lambda: bot.delete_webhook(drop_pending_updates=True),
-                       attempts=2, log_ctx="deleteWebhook")
+            # Close every connection from the previous attempt FIRST — a stale
+            # long-poll loop, webhook or session is what produces 409 Conflict
+            # ("terminated by other getUpdates request").
+            _close_all_connections()
             me = bot.get_me()
             BOT_USERNAME = me.username
             bot_status = f"✅ Telegram bot **@{me.username}** is running."
@@ -3934,13 +3995,27 @@ def run_bot():
             SIDE_POOL.submit(setup_bot_profile)
             SIDE_POOL.submit(setup_menu_button)
             bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True,
-                                 allowed_updates=["message", "callback_query", "inline_query",
-                                                  "chosen_inline_result"])
+                                allowed_updates=["message", "callback_query", "inline_query",
+                                                 "chosen_inline_result"])
+            if _POLL_CONFLICT.is_set():
+                # _LogExceptions stopped the poller on 409: another instance
+                # still owns getUpdates. Close everything again — webhook and
+                # keep-alive sockets from the failed attempt must not survive —
+                # then wait for it to go away instead of hammering Telegram.
+                _POLL_CONFLICT.clear()
+                _close_all_connections()
+                bot_status = "⚠️ Telegram 409: another instance is polling this bot — retrying in 60 s."
+                log.warning("Telegram 409 Conflict: another getUpdates instance is running; "
+                            "closed all connections, retrying in 60 s")
+                time.sleep(60)
+                continue
         except apihelper.ApiTelegramException as e:
             error_code = (getattr(e, "result_json", None) or {}).get("error_code")
             if error_code == 409:
                 # Another instance (old Space replica, second process) is polling.
-                log.warning("Telegram 409 Conflict: another getUpdates instance is running; retrying in 60 s")
+                _close_all_connections()
+                log.warning("Telegram 409 Conflict: another getUpdates instance is running; "
+                            "closed all connections, retrying in 60 s")
                 time.sleep(60)
                 continue
             # 502 Bad Gateway storms from api.telegram.org: log concisely, no

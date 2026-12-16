@@ -132,3 +132,57 @@ def rank_results(query, tracks):
               for index, track in enumerate(tracks)]
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [track for _, _, track in scored]
+
+
+def is_exact_match(query, track):
+    """True when `track` is an exact content match of `query` (the +100 case:
+    query equals the title, the artist+title pair, or the same words)."""
+    q_norm = normalize(query)
+    if not q_norm:
+        return False
+    title = normalize(track.get("title") or track.get("name"))
+    artist = normalize(track.get("artist"))
+    combined = f"{artist} {title}".strip()
+    if q_norm == combined or q_norm == title:
+        return True
+    q_toks, c_toks = tokens(q_norm), tokens(combined)
+    return bool(q_toks) and q_toks == c_toks
+
+
+def prefer_provider(tracks, preferred=("soundcloud",)):
+    """Stable partition: results from `preferred` providers come first.
+
+    When SoundCloud has any results they lead the list — the SoundCloud copy
+    of the song the user asked for comes first — and YouTube fills in after
+    them as the fallback. With no SoundCloud results the order is untouched.
+    Order *inside* each provider group is preserved exactly as ranked.
+    """
+    if not tracks:
+        return tracks
+    preferred = {str(name).lower() for name in preferred}
+    lead, rest = [], []
+    for track in tracks:
+        source = str((track or {}).get("source") or "").lower()
+        (lead if source in preferred else rest).append(track)
+    return lead + rest
+
+
+def pin_exact_match(query, tracks, top=3):
+    """Pull an exact query match back inside the top-`top` slots.
+
+    ``prefer_provider`` may push an exact YouTube match below SoundCloud
+    results; this keeps the "exact match in top-1..3" promise by moving the
+    first exact match (when it sits below the cut) to the last top slot.
+    Nothing moves when the list is short or an exact match is already there.
+    """
+    if len(tracks) <= top:
+        return tracks
+    for index, track in enumerate(tracks):
+        if not is_exact_match(query, track):
+            continue
+        if index < top:
+            return tracks  # already inside the top-3
+        pinned = list(tracks)
+        pinned.insert(top - 1, pinned.pop(index))
+        return pinned
+    return tracks
