@@ -26,7 +26,7 @@ from x_media import is_x_url, x_format, x_format_sort, x_photo_urls
 from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
 from instagram_music import music_in_post, best_track_in_post
 from pinterest_media import is_pinterest_url
-from ranking import rank_results, relevance_score
+from ranking import rank_results, relevance_score, prefer_provider, pin_exact_match, is_exact_match
 
 import requests
 import yt_dlp
@@ -42,7 +42,7 @@ FUNCTIONS = {
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
     'is_music_video', 'music_score', 'youtube_track_from_entry', 'inline_eligible', '_youtube_options',
-    '_search_youtube', '_merge_search_results', '_merged_search_key',
+    '_search_youtube', '_merge_search_results', '_merged_search_key', '_order_search_results',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
     '_download_audio_ytdlp_once', '_probe_duration', '_probe_bytes_duration', '_check_not_truncated',
     '_fetch_segment', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
@@ -305,6 +305,7 @@ class MusicTests(unittest.TestCase):
             '_facebook_photo_fallback': Mock(return_value=None),
             '_pinterest_photo': Mock(return_value=None),
             'rank_results': rank_results, 'relevance_score': relevance_score,
+            'prefer_provider': prefer_provider, 'pin_exact_match': pin_exact_match,
             'fetch_limited': Mock(return_value=(b'video-bytes', 'video/mp4')),
             'ThreadPoolExecutor': ThreadPoolExecutor, 'PoolTimeoutError': PoolTimeoutError,
             'MEDIA_POOL': self.pool,
@@ -635,8 +636,9 @@ class MusicTests(unittest.TestCase):
 
     def test_merge_and_provider_failure_do_not_hide_other_results(self):
         e = self.env
-        # This test is about the provider interleave — ranking is covered by
-        # test_ranking.py, so keep the merge order intact here.
+        # Provider order: SoundCloud leads, YouTube fills in after it. The
+        # exact YouTube match ('Song' for query 'song') is then pinned into
+        # the top-3 by pin_exact_match. Ranking itself: test_ranking.py.
         e['rank_results'] = lambda query, tracks: tracks
         sc = e['_tracks_from_collection']([api_track(1), api_track(2), api_track(3)])
         yt = [e['youtube_track_from_entry'](youtube_entry()),
