@@ -6,7 +6,7 @@ first), and unrequested remix/slowed/live edits sit below plain originals.
 import unittest
 
 from ranking import (normalize, tokens, variant_terms, relevance_score, rank_results,
-                     is_exact_match, prefer_provider, pin_exact_match)
+                     is_exact_match, pin_exact_match)
 
 
 def track(title, artist="Artist", **extra):
@@ -129,32 +129,38 @@ class IsExactMatchTests(unittest.TestCase):
         self.assertFalse(is_exact_match("", track("Hello")))
 
 
-class PreferProviderTests(unittest.TestCase):
-    def test_soundcloud_leads_when_present(self):
+class ProviderBonusTests(unittest.TestCase):
+    """rank_results' provider_bonus: a SoundCloud preference that never hides relevance."""
+
+    @staticmethod
+    def _sc_bonus(track):
+        return 20.0 if track.get("source") == "soundcloud" else 0.0
+
+    def test_default_ranking_mixes_providers_by_relevance(self):
+        weak_yt = track("Hello Live", source="youtube")
+        exact_sc = track("Hello")
+        ranked = rank_results("hello", [weak_yt, exact_sc])
+        self.assertEqual([t["source"] for t in ranked], ["soundcloud", "youtube"])
+
+    def test_bonus_breaks_a_tie_towards_the_preferred_provider(self):
         yt = track("Hello", source="youtube")
-        sc_one, sc_two = track("Hello Live"), track("Hello Remix")
-        ordered = prefer_provider([yt, sc_one, sc_two])
-        self.assertEqual([t["id"] for t in ordered], ["Hello Live", "Hello Remix", "Hello"])
+        sc = track("Hello")  # identical relevance
+        # stable sort keeps the input order without a bonus …
+        self.assertEqual(rank_results("hello", [yt, sc])[0]["source"], "youtube")
+        # … and the SoundCloud copy of the same song wins with the bonus.
+        ordered = rank_results("hello", [yt, sc], provider_bonus=self._sc_bonus)
+        self.assertEqual(ordered[0]["source"], "soundcloud")
+        self.assertEqual(ordered[1]["source"], "youtube")
 
-    def test_order_inside_each_group_is_preserved(self):
-        yt_one = track("A", source="youtube")
-        yt_two = track("B", source="youtube")
-        sc_one = track("C")
-        sc_two = track("D")
-        ordered = prefer_provider([yt_one, sc_one, yt_two, sc_two])
-        self.assertEqual([t["id"] for t in ordered], ["C", "D", "A", "B"])
-
-    def test_without_soundcloud_the_order_is_untouched(self):
-        tracks = [track("A", source="youtube"), track("B", source="youtube")]
-        self.assertEqual(prefer_provider(tracks), tracks)
-
-    def test_missing_source_counts_as_fallback(self):
-        anonymous = {"id": "x", "title": "X"}
-        ordered = prefer_provider([anonymous, track("Y")])
-        self.assertEqual([t["id"] for t in ordered], ["Y", "x"])
+    def test_bonus_does_not_outrank_a_clearly_better_match(self):
+        exact_yt = track("Hello", source="youtube")
+        weak_sc = track("Hello Live Remix Nightcore", source="soundcloud")
+        ordered = rank_results("hello", [weak_sc, exact_yt], provider_bonus=self._sc_bonus)
+        self.assertEqual(ordered[0]["id"], "Hello")
+        self.assertEqual(ordered[0]["source"], "youtube")
 
     def test_empty_list_is_returned_as_is(self):
-        self.assertEqual(prefer_provider([]), [])
+        self.assertEqual(rank_results("q", [], provider_bonus=self._sc_bonus), [])
 
 
 class PinExactMatchTests(unittest.TestCase):
@@ -180,14 +186,26 @@ class PinExactMatchTests(unittest.TestCase):
         pin_exact_match("hello", tracks)
         self.assertEqual(tracks[3]["id"], "Hello")
 
-    def test_combined_pipeline_soundcloud_first_with_top3_exact(self):
-        # rank → prefer → pin: SoundCloud leads, the exact YouTube match is
-        # pinned to3rd place instead of being buried under SC results.
-        yt = track("Hello", source="youtube")
-        sc = [track("Hello Live"), track("Hello Remix"), track("Hello Cover")]
-        ordered = pin_exact_match("hello", prefer_provider(rank_results("hello", [yt] + sc)))
+    def test_combined_pipeline_mixed_with_soundcloud_preference_and_top3_exact(self):
+        # rank(+SoundCloud bonus) → pin: the same song's SoundCloud copy
+        # leads, its YouTube copy follows right after (list stays mixed),
+        # and an exact match can never fall out of the top-3.
+        yt = track("Hello", id="yt1", source="youtube")
+        sc_same = track("Hello")
+        sc_other = track("Other Song")
+        bonus = lambda t: 20.0 if t.get("source") == "soundcloud" else 0.0
+        ordered = pin_exact_match(
+            "hello", rank_results("hello", [sc_other, yt, sc_same], provider_bonus=bonus))
+        self.assertEqual([t["id"] for t in ordered], ["Hello", "yt1", "Other Song"])
+
+    def test_pin_keeps_an_exact_match_inside_top3_after_merge_ordering(self):
+        # Merge interleaving (rank stubbed to identity) can bury the exact
+        # YouTube match at4th — pin pulls it back to3rd.
+        yt = track("Hello", id="yt1", source="youtube")
+        sc = [track("Song One"), track("Song Two"), track("Song Three")]
+        ordered = pin_exact_match("hello", [sc[0], sc[1], yt, sc[2]])
         self.assertEqual([t["id"] for t in ordered],
-                         ["Hello Live", "Hello Remix", "Hello", "Hello Cover"])
+                         ["Song One", "Song Two", "yt1", "Song Three"])
 
 
 if __name__ == "__main__":

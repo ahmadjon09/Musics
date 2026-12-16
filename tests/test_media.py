@@ -16,7 +16,8 @@ env = {'re': re, 'urlparse': urlparse, 'log': logging.getLogger('test'),
        'VIDEO_EXT': {'mp4', 'webm'}, 'PHOTO_EXT': {'jpg', 'jpeg', 'png', 'webp'},
        'AUDIO_EXT': {'mp3'}, 'PICKER_KINDS': {'photo': 'photo', 'video': 'video', 'gif': 'animation'},
        'PICKER_EXT': {'photo': 'jpg', 'video': 'mp4', 'animation': 'mp4'},
-       'MAX_CAROUSEL_ITEMS': 30, 'MEDIA_POOL': ThreadPoolExecutor(max_workers=2)}
+       'MAX_CAROUSEL_ITEMS': 30, 'MEDIA_POOL': ThreadPoolExecutor(max_workers=2),
+       'ITEM_POOL': ThreadPoolExecutor(max_workers=2)}
 exec(compile(module, 'app.py', 'exec'), env)
 
 class MediaTests(unittest.TestCase):

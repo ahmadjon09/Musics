@@ -1,7 +1,12 @@
 """Source-specific media fallbacks: Pinterest, X/Twitter, Facebook, Instagram Stories."""
 import ast
 import json
+import logging
+import os
+import re
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -305,6 +310,112 @@ class SourceFallbackWiringTests(unittest.TestCase):
         self.assertEqual(self.env["_source_kind"]("https://facebook.com/reel/1"), "facebook")
         self.assertEqual(self.env["_source_kind"]("https://instagram.com/stories/u/1/"), "instagram")
         self.assertEqual(self.env["_source_kind"]("https://tiktok.com/@a/video/1"), "default")
+
+
+class ParallelItemDownloadTests(unittest.TestCase):
+    """Photos AND videos of one post download concurrently via ITEM_POOL.
+
+    A Barrier(n, timeout) inside the fetch mock proves concurrency: the
+    serial loop could never release it and the test would fail.
+    """
+
+    source = ast.parse(Path(__file__).resolve().parent.parent.joinpath("app.py").read_text())
+    module = ast.Module(body=[node for node in source.body
+                              if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                              and node.name in {"_fetch_items_parallel", "_x_photo_fallback",
+                                                "_facebook_photo_fallback", "TooBigError",
+                                                "MediaError", "media_item", "media_kind",
+                                                "_ext", "strip_emojis"}],
+                        type_ignores=[])
+
+    def _env(self, **overrides):
+        env = {
+            "log": logging.getLogger("test"),
+            "re": re, "os": os,
+            "ITEM_POOL": ThreadPoolExecutor(max_workers=4),
+            "MAX_CAROUSEL_ITEMS": 30,
+            "VIDEO_EXT": {"mp4", "m4v", "mov", "webm", "mkv"},
+            "PHOTO_EXT": {"jpg", "jpeg", "png", "webp"},
+            "AUDIO_EXT": {"mp3", "m4a", "opus"},
+            "fetch_limited": Mock(return_value=(b"blob", "image/jpeg")),
+            "is_x_url": x_media.is_x_url,
+            "x_photo_urls": Mock(return_value=[]),
+            "is_facebook_post": facebook_media.is_facebook_post,
+            "GALLERY_DL_COOKIE_FILE": "",
+            "YTDLP_COOKIE_FILE": "",
+            "download_facebook_photos": Mock(return_value=[]),
+            "GalleryDlError": facebook_media.GalleryDlError,
+        }
+        env.update(overrides)
+        exec(compile(self.module, "app.py", "exec"), env)
+        self.addCleanup(env["ITEM_POOL"].shutdown, wait=False)
+        return env
+
+    @staticmethod
+    def _barrier_fetch(barrier):
+        def fetch(url):
+            barrier.wait()  # every ref must be in flight at the same time
+            ctype = "video/mp4" if url.endswith(".mp4") else "image/jpeg"
+            return url.encode(), ctype
+        return fetch
+
+    def test_facebook_photos_and_videos_download_concurrently(self):
+        env = self._env(fetch_limited=self._barrier_fetch(threading.Barrier(3, timeout=5)))
+        env["download_facebook_photos"] = Mock(return_value=[
+            {"url": "https://f.test/1.jpg"},
+            {"url": "https://f.test/2.mp4"},
+            {"url": "https://f.test/3.jpg"},
+        ])
+        result = env["_facebook_photo_fallback"]("https://www.facebook.com/user/posts/1", None)
+        self.assertIsNotNone(result)
+        self.assertEqual([i["kind"] for i in result["items"]], ["photo", "video", "photo"])
+        self.assertEqual([i["data"] for i in result["items"]],
+                         [b"https://f.test/1.jpg", b"https://f.test/2.mp4", b"https://f.test/3.jpg"])
+
+    def test_x_photos_download_concurrently_and_keep_order(self):
+        env = self._env(fetch_limited=self._barrier_fetch(threading.Barrier(3, timeout=5)))
+        env["x_photo_urls"] = Mock(return_value=["https://x.test/a.jpg",
+                                                 "https://x.test/b.jpg",
+                                                 "https://x.test/c.jpg"])
+        result = env["_x_photo_fallback"]("https://x.com/u/status/1", None)
+        self.assertIsNotNone(result)
+        self.assertEqual([i["kind"] for i in result["items"]], ["photo", "photo", "photo"])
+        self.assertEqual([i["data"] for i in result["items"]],
+                         [b"https://x.test/a.jpg", b"https://x.test/b.jpg", b"https://x.test/c.jpg"])
+
+    def test_broken_item_is_skipped_without_losing_the_rest(self):
+        def fetch(url):
+            if "bad" in url:
+                raise ValueError("broken")
+            return url.encode(), "image/jpeg"
+        env = self._env(fetch_limited=fetch)
+        env["x_photo_urls"] = Mock(return_value=["https://x.test/ok1.jpg",
+                                                 "https://x.test/bad.jpg",
+                                                 "https://x.test/ok2.jpg"])
+        result = env["_x_photo_fallback"]("https://x.com/u/status/1", None)
+        self.assertEqual([i["data"] for i in result["items"]],
+                         [b"https://x.test/ok1.jpg", b"https://x.test/ok2.jpg"])
+
+    def test_too_big_aborts_the_whole_download(self):
+        env = self._env()
+
+        def fetch(url):
+            if "big" in url:
+                raise env["TooBigError"]()
+            return url.encode(), "image/jpeg"
+
+        env["fetch_limited"] = fetch
+        env["download_facebook_photos"] = Mock(return_value=[
+            {"url": "https://f.test/ok.jpg"},
+            {"url": "https://f.test/big.mp4"},
+        ])
+        with self.assertRaises(env["TooBigError"]):
+            env["_facebook_photo_fallback"]("https://www.facebook.com/user/posts/1", None)
+
+    def test_empty_refs_return_none_without_touching_the_pool(self):
+        env = self._env()
+        env["x_photo_urls"] = Mock(return_value=[])
+        self.assertIsNone(env["_x_photo_fallback"]("https://x.com/u/status/1", None))
 
 
 if __name__ == "__main__":
