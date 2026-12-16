@@ -14,16 +14,23 @@ pinned: false
 
 Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 
-- 🔎 Paged music search across SoundCloud and YouTube (up to 30 results), with YouTube versions labelled
+- 🔎 Paged music search across SoundCloud and YouTube (up to 30 results), with YouTube versions
+  labelled — and **relevance-ranked**: exact title/artist matches always come first, while
+  unrequested remix/slowed/nightcore/live edits are pushed below the originals (`ranking.py`)
 - 🎙 Song recognition from voice messages, audio and video notes — with a cover-art card
   (album, year, genre), reactions and a message effect
-- 📥 **Downloads from links** — TikTok, Instagram, YouTube, X, Facebook, Pinterest, Reddit, VK…
-  Videos, photos and whole carousels (sent as albums). Under a video: **🎵 Find the music**
-  (recognises the song used in it) and **🎧 Audio** (the sound as MP3). Powered by a self-hosted
+- 📥 **Downloads from links** — TikTok, Instagram (posts, Reels, **Stories**), YouTube, X/Twitter,
+  Facebook (videos & Reels), Pinterest, Reddit, VK…
+  Videos, photos and whole carousels (sent as albums). Every source has its own bounded
+  fallback chain (page-JSON / fxtwitter / gallery-dl / m3u8) with clear error messages.
+  Under a video: **🎵 Find the music** (recognises the song used in it) and **🎧 Audio**
+  (the sound as MP3). Powered by a self-hosted
   [cobalt](https://github.com/imputnet/cobalt) instance, with yt-dlp as a fallback
 - 🌐 **Uzbek, Russian and English** — picked automatically from the user's Telegram language;
   anyone else chooses on /start, and `/lang` (or the 🌐 button in /help) switches any time.
   Texts live in `i18n.py`
+- 📖 **/help is an inline menu** — section buttons (Music search, Video/Story download,
+  Commands, Help & support) open their help text in place via `callback_query`
 - 📋 Track list: plain numbers (1, 2, 3…), tap a duration to copy it
 - 🔍 / ⌛ status emoji while searching / downloading (removed when done)
 - 💬 **Inline mode** — type `@yourbot song` in any chat and send the track right there
@@ -53,7 +60,8 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `WARP_ENABLED` | no | Experimental, opt-in WARP over TCP/443 for YouTube. Set `1` **only if you accept Cloudflare's WARP terms**; see below. |
 | `WARP_STATE_DIR` | no | Private directory outside the repository for the generated WARP identity and pinned client. Defaults to `~/.cache/musics-warp`. |
 | `YOUTUBE_PROXY` | no | Trusted HTTP(S) or SOCKS5 proxy used only for YouTube yt-dlp requests; takes precedence over `WARP_ENABLED`. Store credential-bearing URLs as Secrets. |
-| `DB_FILE` | no | Path of the SQLite cache database. Defaults to `/data/musics/cache.db` when `/data` exists (persistent volume), otherwise `cache.db` next to `app.py`. A legacy `CACHE_FILE=*.json` value is mapped to a sibling `.db` file and migrated once. |
+| `DB_URL` | no | **Neon PostgreSQL** connection URL (e.g. `postgresql://user:pass@ep-xxx.neon.tech:5432/neondb?sslmode=require`). When set, **every cache** — search results, media metadata, Telegram `file_id`s, settings — is stored in Postgres through a `psycopg` connection pool; the required tables and indexes (`search_cache`, `media_cache`, `file_cache`, `kv` + timestamps/keyword/`file_id` indexes) are created automatically on startup. Falls back to SQLite if the URL is unreachable. Env var name is exactly `DB_URL`. |
+| `DB_FILE` | no | Path of the SQLite cache database (used when `DB_URL` is not set). Defaults to `/data/musics/cache.db` when `/data` exists (persistent volume), otherwise `cache.db` next to `app.py`. A legacy `CACHE_FILE=*.json` value is mapped to a sibling `.db` file and migrated once. |
 | `YOUTUBE_MUSIC_SEARCH` | no | `1` (default): YouTube results are searched on `music.youtube.com` first (songs only) and ranked so official music releases (Topic/VEVO channels, "official audio/video", lyrics) come first; plain web search is the fallback. Set `0` to search the web directly. |
 | `TG_READ_TIMEOUT` | no | Read timeout in seconds for Telegram Bot API calls (default `25`). pyTelegramBotAPI retries transient errors (`RETRY_ON_ERROR`) 3 times; file uploads use `UPLOAD_TIMEOUT=180` s so a 50 MB file is never cut off mid-transfer. |
 | `ADMIN_IDS` | no | Comma/space separated Telegram user IDs (e.g. `123456789,987654321`) allowed to use the **Admin Panel** in the Mini App: status, logs, broadcast, cache clear, maintenance toggle. Unset = no admin. Keep this private. |
@@ -249,21 +257,34 @@ which opens the Mini App directly on the Dashboard tab.
   a new message. The track list itself is classic HTML (raw line breaks preserved, bold,
   italic, code), identical to the pre-rework format.
 
-### Instagram / Facebook / X media fixes
+### Source-specific media downloads (Pinterest, X, Facebook, Instagram Stories)
 
-- **Instagram** — carousels/videos come from the custom `InstagramMediaIE` (original photo slides,
-  up to 30 items). Music use in a post (e.g. Reels) is also detected via the public embed page
-  (`clips_music_attribution_info`), and the detected track is surfaced as a caption under the
-  media (no login required, best-effort).
-- **Facebook** — `story.php` / `permalink.php` / `photo.php` / `posts/<id>` URLs are routed to
-  [gallery-dl](https://github.com/mikf/gallery-dl) (`--dump-json`) for album/photo posts.
-  Reels/videos (`/reel/`, `/watch`, `/videos/`) still go through cobalt/yt-dlp. Photo-only posts
-  no longer fail as "No video formats found". Set `GALLERY_DL_COOKIE_FILE` for logged-in albums.
-- **X / Twitter** — photo-only tweets no longer hard-fail. The bot tries yt-dlp with an X-tuned
-  format string (direct MP4 720p, HLS fallback), and falls back to oEmbed/status-page thumbnails
-  for photo posts. Cobalt remains the primary route for X media.
-- **Pinterest** — image pins (no video formats) use thumbnails via yt-dlp; video pins still
-  download as before.
+Each source has a **bounded fallback chain** (`SOURCE_TIMEOUTS` + `_run_source` in `app.py`,
+per-source `timeout`s in the modules) that only runs when yt-dlp itself produced no files, and
+every failure maps to a clear i18n error message instead of a generic one:
+
+- **Pinterest** — `pinterest_media.py` reads the pin page JSON (`__PWS_DATA__`) for a direct
+  MP4 (highest resolution ≤1080p) or an m3u8 manifest — this survives Pinterest's fake-404
+  API issue that breaks yt-dlp video pins. Then the image-pin thumbnail probe (now
+  exception-isolated), then cobalt/yt-dlp as usual.
+- **X / Twitter** — yt-dlp runs with an X-tuned format string plus `format_sort`
+  (resolution → real bitrate → direct HTTP before HLS), so the best bitrate within 720p wins.
+  If extraction finds no formats, `x_video_urls()` asks the public fxtwitter API for the
+  tweet's MP4 variants **sorted by bitrate** and downloads the best one; photo-only posts fall
+  back to the status-page/oEmbed thumbnails. `x.com` and `twitter.com` (incl. `www`/`mobile`)
+  are both recognised.
+- **Facebook** — public videos/reels: yt-dlp → `facebook_video_url()` (page HTML
+  `playable_url`/`browser_native_hd_url`, original + `mbasic` page) → cobalt. Photo/album
+  posts go through gallery-dl (`story.php`/`permalink.php` are normalised to `/posts/<id>`);
+  a video URL returned by gallery-dl is now sent as a video instead of being dropped.
+- **Instagram Stories** — `/stories/<user>/<id>` links are handled by yt-dlp's
+  `InstagramStoryIE` with the `YTDLP_COOKIE_FILE` session. If the story needs a login (or no
+  cookies are configured) the user gets a dedicated **"Stories need a logged-in session"**
+  message instead of a generic failure; an anonymous page-JSON probe (`story_media_url`)
+  is tried first for the rare public story.
+- **Instagram posts/Reels** — unchanged: custom `InstagramMediaIE` keeps original photo slides
+  (up to 30 items) and the post's music (`clips_music_attribution_info`) is surfaced under the
+  media.
 
 ### BotFather settings (for inline mode)
 
@@ -303,36 +324,59 @@ BOT_TOKEN=... python app.py
 
 Check out the configuration reference at https://huggingface.co/docs/hub/spaces-config-reference
 
-### Persistent cache — SQLite (survives restarts and rebuilds)
+### Persistent cache — Neon PostgreSQL (`DB_URL`) or SQLite (survives restarts)
 
-All cached values — search results, Telegram `file_id`s, Shazam results, user
-language, the SoundCloud `client_id` — live in **one SQLite database** (`db.py`),
-not in a JSON file. WAL journaling plus a single locked connection make it safe
-for all bot worker threads at once, and a restart/rebuild reloads everything
-from disk. On Hugging Face, **enable persistent storage mounted at `/data`**;
-the bot automatically uses `/data/musics/cache.db` (override with `DB_FILE`, or
-with the legacy `CACHE_FILE` variable — a `.json` value is mapped to a sibling
-`.db` and migrated once). With no volume the bot logs a warning and uses an
-ephemeral `cache.db` next to `app.py`. The database file is private and git-ignored;
-the same Telegram bot token is needed to reuse cached file IDs.
+All cached values — search results (per-provider **and** the merged, ranked list),
+Telegram `file_id`s, media metadata, Shazam results, user language, the SoundCloud
+`client_id` — live in **one database** (`db.py`), never in a JSON file.
 
-Schema (see `db.py` for the authoritative DDL):
+**Set `DB_URL` to your Neon PostgreSQL URL and everything is stored in Neon** through a
+`psycopg` **connection pool** (no per-call connects). The schema is created automatically
+on startup — no migration step:
 
 ```sql
-CREATE TABLE IF NOT EXISTS kv (
-    key        TEXT PRIMARY KEY,   -- e.g. "tgfile2:<url>", "search7:<query>"
-    value      TEXT NOT NULL,       -- JSON-serialized value
-    created_at REAL NOT NULL        -- unix time of the last write
-);
-CREATE INDEX IF NOT EXISTS idx_kv_created ON kv(created_at);  -- retention purge
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+kv            -- generic cache (language, track registry, markers)
+search_cache  -- search results: query_key PK, indexed by search keyword + created/updated
+media_cache   -- per-URL media metadata: url_hash PK, indexed by url + created/updated
+file_cache    -- Telegram file_ids: file_key PK, indexed by file_id + source url + times
+meta          -- schema_version …
 ```
 
-TTL semantics are unchanged: a read with `ttl=None` never expires (file IDs,
-language), otherwise an entry is valid while `0 <= now - created_at < ttl`.
-Writes are batched into one transaction, unserializable values are skipped
-instead of poisoning the batch, and a background thread purges entries older
-than 30 days so the database cannot grow forever.
+Cache-key routing (which family lands in which table) is `route_key()` in `db.py`:
+`search*` → `search_cache`, `media*`/`tgmedia*` → `media_cache`,
+`tgfile*`/`tgpostaudio*` → `file_cache`, everything else → `kv`.
+An unreachable `DB_URL` logs an error and falls back to SQLite so the bot never goes down.
+
+Without `DB_URL` the local **SQLite** database is used (WAL journaling, one locked
+connection — safe for all bot worker threads). On Hugging Face, **enable persistent
+storage mounted at `/data`**; the bot automatically uses `/data/musics/cache.db`
+(override with `DB_FILE`, or with the legacy `CACHE_FILE` variable — a `.json` value is
+mapped to a sibling `.db` and migrated once). With no volume the bot logs a warning and
+uses an ephemeral `cache.db` next to `app.py`. The file is private and git-ignored; the
+same bot token is needed to reuse cached file IDs.
+
+TTL semantics are identical on both backends: a read with `ttl=None` never expires
+(file IDs, language), otherwise an entry is valid while `0 <= now - created_at < ttl`.
+Writes are batched into one transaction, unserializable values are skipped instead of
+poisoning the batch, and a background thread purges entries older than 30 days so the
+database cannot grow forever. **Repeat searches never re-hit the providers**: a merged
+result cache (`searchm:`) answers from one DB row, and cached `file_id`s skip both the
+download and the upload.
+
+## Tests
+
+```bash
+pip install -r requirements.txt starlette httpx   # app.py import needs the full set
+python -m unittest discover -s tests              # offline — no Telegram/network needed
+```
+
+- Most tests are offline: they AST-extract the functions under test or mock the network, so
+  no `BOT_TOKEN` is required.
+- `tests/test_db_postgres.py` exercises the real **Neon/PostgreSQL store** against a local
+  PostgreSQL server when the optional `pgserver` package is installed
+  (`pip install pgserver`); without it those integration tests are skipped and only the
+  routing/schema tests run.
+- Tests never read `DB_URL` — set it only for the running bot.
 
 ### Reliability: retries, timeouts, answered callbacks
 

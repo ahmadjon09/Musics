@@ -6,8 +6,12 @@ The bot previously relied on cobalt alone for X posts, which means:
     raises "No video could be found in this tweet" for photo-only posts.
 
 This module adds:
-  * ``is_x_url`` — tweet/status/post detection
-  * ``x_format()`` — a format string tuned for X's HLS/MP4 variant mix
+  * ``is_x_url`` — tweet/status/post detection (x.com, twitter.com, mobile
+    and www subdomains)
+  * ``x_format()`` — a format string tuned for X's HLS/MP4 variant mix,
+    preferring the highest-bitrate direct MP4 ≤720p for Telegram
+  * ``x_video_urls`` — best-bitrate MP4 variants of a tweet's video via the
+    public fxtwitter API, used when yt-dlp finds no formats (fallback only)
   * ``x_photo_urls`` — best-effort photos for photo-only posts (oEmbed
     thumbnail + the status page's pbs.twimg.com image URLs), used only as a
     fallback when no video can be extracted. This is explicitly *best
@@ -47,12 +51,66 @@ def tweet_id(url):
 
 
 def x_format(requested=None):
-    """Format string for X/Twitter: prefer a direct 720p MP4, then HLS ≤720p.
+    """Format string for X/Twitter: highest-quality direct MP4 ≤720p first.
 
     X offers both direct http-* MP4 variants and m3u8 HLS variants; the plain
     ``bv*+ba`` merge is unsupported for m3u8, so fall back to a single ``b``.
+    The order prefers the best bitrate available within the Telegram-friendly
+    720p cap (avc1 plays natively), then any ≤720p MP4, then HLS, then the
+    best remaining stream.
     """
-    return "bv*[height<=720][ext=mp4][vcodec^=avc1]/b[height<=720][ext=mp4]/b[height<=720]/b"
+    return ("bv*[height<=720][ext=mp4][vcodec^=avc1]/b[height<=720][ext=mp4]/"
+            "bv*[height<=720]/b[height<=720]/b")
+
+
+def x_format_sort():
+    """yt-dlp ``format_sort`` for X: resolution, then real bitrate, direct
+    HTTP protocol before HLS — used together with :func:`x_format`."""
+    return ["res", "vbr", "proto:http", "-proto:m3u8"]
+
+
+# Public fxtwitter API: JSON with every video variant + its bitrate.
+_FXTWITTER_API = "https://api.fxtwitter.com/status/{tweet_id}"
+
+
+def x_video_urls(url, session=None, timeout=(8, 15)):
+    """Best-bitrate MP4 variants of a tweet's video via the fxtwitter API.
+
+    Returns ``[(mp4_url, bitrate), …]`` sorted best-first (highest bitrate
+    wins — X labels variants 256k/832k/2176k…), or ``[]``. Bounded and
+    best-effort: any failure logs and returns an empty list so the caller can
+    continue with the photo fallback / yt-dlp / cobalt.
+    """
+    tid = tweet_id(url)
+    if not tid:
+        return []
+    try:
+        resp = (session or requests.Session()).get(
+            _FXTWITTER_API.format(tweet_id=tid),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; MusicsBot/1.0)"},
+            timeout=timeout)
+        data = resp.json()
+    except Exception as e:
+        log.info("fxtwitter video API failed (%s)", type(e).__name__)
+        return []
+    media = ((data.get("tweet") or {}).get("media") or {})
+    variants = (media.get("video") or {}).get("variants") or []
+    out = []
+    for variant in variants:
+        if not isinstance(variant, dict):
+            continue
+        if (variant.get("type") or "").split(";")[0] not in ("video/mp4", ""):
+            continue
+        video_url = variant.get("url")
+        if not video_url or ".mp4" not in video_url:
+            continue
+        try:
+            bitrate = int(variant.get("bitrate") or 0)
+        except (TypeError, ValueError):
+            bitrate = 0
+        out.append((video_url, bitrate))
+    out.sort(key=lambda item: item[1], reverse=True)
+    return out
 
 
 _OEM_URL_RE = re.compile(r"https?://(?:pbs\.twimg\.com|video\.twimg\.com)/[^\s\"'<>]+")

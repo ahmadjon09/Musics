@@ -12,6 +12,9 @@ This module:
   * converts story.php/permalink.php/photo.php URLs to the /posts/<id> form
   * downloads photos via gallery-dl (no dependencies beyond the CLI),
     returning media_item dicts exactly like the rest of the media pipeline
+  * extracts a public video/reel's direct MP4 from the page HTML
+    (:func:`facebook_video_url`) as a bounded fallback when yt-dlp and
+    cobalt cannot produce formats
 """
 
 import json
@@ -20,6 +23,8 @@ import os
 import re
 import subprocess
 from urllib.parse import parse_qsl, urlparse, urlunparse
+
+import requests
 
 log = logging.getLogger("musics.facebook_media")
 
@@ -82,6 +87,78 @@ def normalize_post_url(url):
 
 class GalleryDlError(Exception):
     pass
+
+
+# ---------- public video/reel fallback (page HTML → direct MP4) ----------
+
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+# Keys in Facebook's embedded video JSON, best quality first.
+_VIDEO_URL_KEYS = (
+    "playable_url_hd", "browser_native_hd_url",
+    "playable_url", "browser_native_sd_url", "video_url",
+)
+
+_VIDEO_URL_RE = re.compile(
+    r'"(?:%s)":"(?P<url>[^"]+)"' % "|".join(_VIDEO_URL_KEYS))
+
+
+def _unescape_json_string(raw):
+    """Decode a JSON string fragment (\\u0025, \\/ …) without a full parse."""
+    try:
+        return json.loads('"' + raw + '"')
+    except ValueError:
+        return raw.replace("\\/", "/").replace("\\u0025", "%")
+
+
+def _video_urls_in(html_text):
+    """Direct video URLs found in a Facebook page, best quality first."""
+    seen, ordered = set(), []
+    for match in _VIDEO_URL_RE.finditer(html_text or ""):
+        video_url = _unescape_json_string(match.group("url"))
+        if not video_url.startswith(("http://", "https://")):
+            continue
+        if "fbcdn" not in video_url and ".mp4" not in video_url and ".m3u8" not in video_url:
+            continue
+        if video_url in seen:
+            continue
+        seen.add(video_url)
+        ordered.append(video_url)
+    return ordered
+
+
+def facebook_video_url(url, cookie_file=None, timeout=(8, 20), session=None):
+    """Best direct MP4 (or m3u8) URL of a public Facebook video/reel, or None.
+
+    Bounded and best-effort: fetches the original page and the lighter
+    ``mbasic`` copy, never raises. `cookie_file` is accepted for symmetry
+    with the other fallbacks but public videos do not need it.
+    """
+    sess = session or requests.Session()
+    pages = [url]
+    parsed = urlparse(url)
+    if parsed.path and not parsed.path.startswith("/watch"):
+        pages.append(urlunparse((parsed.scheme, "mbasic.facebook.com",
+                                 parsed.path, "", parsed.query, "")))
+    for page in pages:
+        try:
+            resp = sess.get(page, headers={"User-Agent": _UA,
+                                           "Accept-Language": "en"},
+                            timeout=timeout, allow_redirects=True)
+            if resp.status_code >= 400:
+                continue
+            candidates = _video_urls_in(resp.text)
+        except Exception as e:  # never raise out of the bot's worker threads
+            log.info("Facebook page fetch failed (%s)", type(e).__name__)
+            continue
+        for video_url in candidates:
+            # Prefer a real progressive MP4 over an HLS manifest.
+            if ".mp4" in video_url.lower():
+                return video_url
+        if candidates:
+            return candidates[0]
+    return None
 
 
 def _gallery_dl_json(url, cookie_file=None, timeout=120):

@@ -46,7 +46,7 @@ import threading
 import time
 import wave
 from collections import OrderedDict
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as PoolTimeoutError, wait
 from contextlib import contextmanager
 from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
@@ -62,13 +62,17 @@ from mutagen.mp4 import MP4, MP4Cover
 from shazamio import Shazam
 from telebot import apihelper, types
 
-from db import SQLiteStore, migrate_legacy_json, read_legacy_json
+from db import open_store, migrate_legacy_json, read_legacy_json, db_url_from_env
 from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
-from instagram_media import InstagramMediaIE, is_instagram_post
-from x_media import is_x_url, x_format, x_photo_urls
-from facebook_media import is_facebook_url, is_facebook_video, is_facebook_post, download_facebook_photos, GalleryDlError
+from instagram_media import (InstagramMediaIE, is_instagram_post, is_instagram_story,
+                             story_media_url)
+from x_media import is_x_url, x_format, x_format_sort, x_photo_urls, x_video_urls
+from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post,
+                            download_facebook_photos, facebook_video_url, GalleryDlError)
+from pinterest_media import is_pinterest_url, pinterest_media_url
 from instagram_music import music_in_post, best_track_in_post
+from ranking import rank_results, relevance_score
 import status as _bot_status
 from miniapp import build_miniapp_app, parse_admin_ids
 
@@ -108,6 +112,10 @@ def _default_db_file():
 
 
 DB_FILE = _default_db_file()
+# Neon PostgreSQL connection URL — when set, EVERY cache (search results,
+# media metadata, Telegram file_ids, settings) lives in Postgres instead of
+# the local SQLite file. See db.py for the auto-created tables/indexes.
+DB_URL = db_url_from_env()
 CACHE_TTL = 24 * 60 * 60  # 24 hours
 
 SAMPLE_RATE = 16000
@@ -168,13 +176,14 @@ if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
     COBALT_API_URL += "/"
 
 # ==========================================
-# PERSISTENT CACHE — SQLite (db.py)
+# PERSISTENT CACHE — Neon PostgreSQL / SQLite (db.py)
 # ==========================================
-# One WAL-mode database holds every cached value (search results, Telegram
-# file_ids, Shazam results, user language, the SoundCloud client_id). Unlike the
-# old in-memory dict + JSON file, entries survive restarts/rebuilds and all bot
-# worker threads share one consistent store. Schema and indexes: see db.py.
-
+# One database holds every cached value (search results, Telegram file_ids,
+# Shazam results, user language, the SoundCloud client_id). With DB_URL set
+# the store is Neon PostgreSQL — search/media/file_id caches land in their own
+# indexed tables through a psycopg connection pool; otherwise a local WAL-mode
+# SQLite file is used. Entries survive restarts/rebuilds and all bot worker
+# threads share one consistent store. Schema and indexes: see db.py.
 
 
 # ---------- telemetry: status counters, log capture ----------
@@ -218,7 +227,7 @@ def _logs(n):
     return _bot_status.recent_logs(n)
 
 
-store = SQLiteStore(DB_FILE)
+store = open_store(DB_FILE, db_url=DB_URL)
 
 
 def _read_cache(path):
@@ -235,8 +244,11 @@ if store.count() == 0:
             if migrated:
                 log.info("📦 Migrated %d legacy JSON cache entries into SQLite", migrated)
             break
-if DB_FILE == os.path.join(_BASE_DIR, "cache.db"):
-    log.warning("Cache uses ephemeral app storage; mount persistent storage and set DB_FILE to survive rebuilds")
+if DB_URL:
+    log.info("📦 Cache backend: %s, %d entries", store.backend, store.count())
+elif DB_FILE == os.path.join(_BASE_DIR, "cache.db"):
+    log.warning("Cache uses ephemeral app storage; mount persistent storage, set DB_FILE, "
+                "or set DB_URL (Neon PostgreSQL) to survive rebuilds")
 else:
     log.info("📦 SQLite cache at %s (%d entries)", DB_FILE, store.count())
 
@@ -248,7 +260,7 @@ def cache_get(key, ttl=CACHE_TTL):
 
 
 def cache_set_many(values):
-    """Persist a batch in one SQLite transaction (one write per batch, not per item)."""
+    """Persist a batch in one transaction (one write per batch, not per item)."""
     store.set_many(values)
 
 
@@ -894,29 +906,32 @@ def _search_youtube(query, limit):
             if proxy:
                 opts["logger"] = _YTDLP_PROXY_LOGGER
         # YouTube Music search first (songs only), plain web search as fallback;
-        # both go through the same non-music keyword + duration filter.
+        # both go through the same non-music keyword + duration filter — and are
+        # now issued IN PARALLEL so a slow music.youtube.com never delays the
+        # plain search (and vice versa): each query gets its own YoutubeDL,
+        # because yt-dlp instances are not thread-safe.
         queries = []
         if YOUTUBE_MUSIC_SEARCH:
             queries.append(f"https://music.youtube.com/search?q={quote_plus(query)}")
         queries.append(f"ytsearch{search_size}:{query}")
-        tracks, seen, last_error = [], set(), None
-        with ytdlp_options_for_url(url, opts) as options:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                for search_url in queries:
+
+        def run_query(search_url):
+            """One query → (tracks, error). Runs on its own thread/YoutubeDL."""
+            found, last_error = [], None
+            with ytdlp_options_for_url(url, dict(opts)) as options:
+                with yt_dlp.YoutubeDL(options) as ydl:
                     try:
                         info = ydl.extract_info(search_url, download=False, process=False) or {}
                     except Exception as e:
-                        last_error = e
                         log.info("YouTube search source failed (%s)", type(e).__name__)
-                        continue
+                        return None, e
                     entries = info.get("entries") or ()
                     try:
                         for entry in entries:
                             track = youtube_track_from_entry(entry)
-                            if track and track["id"] not in seen and is_downloadable(track):
-                                seen.add(track["id"])
-                                tracks.append(track)
-                                if len(tracks) >= limit:
+                            if track and is_downloadable(track):
+                                found.append(track)
+                                if len(found) >= limit:
                                     break
                     finally:
                         # A lazy search generator may otherwise fetch continuation pages
@@ -924,8 +939,29 @@ def _search_youtube(query, limit):
                         close = getattr(entries, "close", None)
                         if close:
                             close()
+            return found, last_error
+
+        if len(queries) == 1:
+            results = [run_query(queries[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(queries), thread_name_prefix="ytq") as pool:
+                # A fresh pool (not SEARCH_POOL): this code already runs inside a
+                # SEARCH_POOL worker and must not wait on sibling workers.
+                results = [future.result() for future in
+                           [pool.submit(run_query, q) for q in queries]]
+        tracks, seen, last_error = [], set(), None
+        for found, error in results:
+            if found is None:
+                last_error = error or last_error
+                continue
+            for track in found:
+                if track["id"] not in seen:
+                    seen.add(track["id"])
+                    tracks.append(track)
                     if len(tracks) >= limit:
                         break
+            if len(tracks) >= limit:
+                break
         if not tracks and last_error is not None:
             raise last_error
         # Stable sort: official music releases (Topic/VEVO/official audio) first,
@@ -958,13 +994,28 @@ def _merge_search_results(soundcloud, youtube, limit):
     return result
 
 
+def _merged_search_key(query, limit):
+    """Cache key of the merged+ranked result list (scope-sensitive)."""
+    return f"searchm:{soundcloud_cookie_scope()}:{youtube_egress_scope()}:{limit}:{query.lower()}"
+
+
 def search_tracks(query, limit=SEARCH_LIMIT):
     query = strip_emojis(query)
     if not query or limit <= 0:
         return []
     _bot_status.add_search()
+    # Fast path: a repeat query answers from one DB row — no provider calls,
+    # no network. The merged list was already ranked when it was stored.
+    cached = cache_get(_merged_search_key(query, limit), ttl=SEARCH_CACHE_TTL)
+    if cached:
+        available = [track for track in cached if is_downloadable(track)][:limit]
+        if available:
+            return remember_tracks(rank_results(query, available))
     if not YOUTUBE_SEARCH_ENABLED:
-        return search_soundcloud(query, limit)
+        tracks = rank_results(query, remember_tracks(search_soundcloud(query, limit)))
+        if tracks:
+            cache_set(_merged_search_key(query, limit), tracks)
+        return tracks
     futures = {
         "soundcloud": SEARCH_POOL.submit(search_soundcloud, query, limit),
         "youtube": SEARCH_POOL.submit(_search_youtube, query, limit),
@@ -1013,7 +1064,12 @@ def search_tracks(query, limit=SEARCH_LIMIT):
     tracks = _merge_search_results(results.get("soundcloud", []), results.get("youtube", []), limit)
     if not successes or (not tracks and successes < len(futures)):
         raise RuntimeError("Music search unavailable or incomplete")
-    return remember_tracks(tracks)
+    # Relevance ranking: exact query matches (title / artist+title) first,
+    # unrequested remix/slowed/live variants pushed below the originals.
+    tracks = rank_results(query, remember_tracks(tracks))
+    if tracks:
+        cache_set(_merged_search_key(query, limit), tracks)
+    return tracks
 
 
 @contextmanager
@@ -1702,7 +1758,8 @@ def _facebook_photo_fallback(url, opts):
         return None
     cookie_file = GALLERY_DL_COOKIE_FILE or YTDLP_COOKIE_FILE or None
     try:
-        photo_refs = download_facebook_photos(url, cookie_file=cookie_file, timeout=120)
+        # Must finish inside the facebook SOURCE_TIMEOUTS budget (60 s).
+        photo_refs = download_facebook_photos(url, cookie_file=cookie_file, timeout=50)
     except GalleryDlError as e:
         log.info("Facebook gallery-dl failed (%s)", e)
         return None
@@ -1717,13 +1774,18 @@ def _facebook_photo_fallback(url, opts):
         seen.add(img_url)
         try:
             blob, ctype = fetch_limited(img_url)
-            if not ctype.lower().startswith("image/"):
-                # gallery-dl may return a video url; let yt-dlp handle it
+            if ctype.lower().startswith("video/") or _ext(img_url) in VIDEO_EXT:
+                # gallery-dl can return the post's video too — yt-dlp already
+                # failed here, so send what we got instead of dropping it.
+                ext = _ext(img_url) or "mp4"
+                items.append(media_item("video", blob, "facebook." + (ext if ext in VIDEO_EXT else "mp4")))
+            elif ctype.lower().startswith("image/"):
+                ext = _ext(ref.get("name") or img_url)
+                if ext not in PHOTO_EXT:
+                    ext = "jpg"
+                items.append(media_item("photo", blob, "facebook." + ext))
+            else:
                 continue
-            ext = _ext(ref.get("name") or img_url)
-            if ext not in PHOTO_EXT:
-                ext = "jpg"
-            items.append(media_item("photo", blob, "facebook." + ext))
             if len(items) >= MAX_CAROUSEL_ITEMS:
                 break
         except TooBigError:
@@ -1737,6 +1799,161 @@ def _facebook_photo_fallback(url, opts):
 
 def _media_ytdlp(url):
     return _with_youtube_proxy(url, lambda proxy: _media_ytdlp_once(url, proxy))
+
+
+# ---------- per-source timeouts and fallbacks ----------
+
+# Hard ceiling for one source-specific fallback attempt (seconds). The primary
+# yt-dlp extraction is bounded by its own socket_timeout/retries.
+SOURCE_TIMEOUTS = {"pinterest": 45, "x": 45, "facebook": 60, "instagram": 45,
+                   "default": 60}
+
+
+def _source_kind(url):
+    if is_pinterest_url(url):
+        return "pinterest"
+    if is_x_url(url):
+        return "x"
+    if is_facebook_url(url):
+        return "facebook"
+    if is_instagram_post(url) or is_instagram_story(url):
+        return "instagram"
+    return "default"
+
+
+class _SourceTimeout(Exception):
+    """One source fallback exceeded its SOURCE_TIMEOUTS budget."""
+
+
+def _run_source(fn, url, opts=None):
+    """Run one source fallback on the media pool with a hard timeout.
+
+    Raises :class:`_SourceTimeout` when the attempt exceeds its per-source
+    budget (the worker keeps running out its own bounded network calls); any
+    other exception propagates so the caller can try the next fallback.
+    `fn(url, opts)` must be best-effort and never raise anything the user
+    should see directly — except TooBigError, which the caller re-raises.
+    """
+    timeout = SOURCE_TIMEOUTS.get(_source_kind(url), SOURCE_TIMEOUTS["default"])
+    future = MEDIA_POOL.submit(fn, url, opts)
+    try:
+        return future.result(timeout=timeout)
+    except PoolTimeoutError:
+        log.info("source fallback %s timed out after %ss (%s)",
+                 getattr(fn, "__name__", fn), timeout, _source_kind(url))
+        future.cancel()
+        raise _SourceTimeout() from None
+
+
+def _is_timeout_error(error):
+    text = str(error).lower()
+    return any(word in text for word in ("timed out", "timeout", "time-out",
+                                         "read operation timed"))
+
+
+def _source_video_item(video_url, name):
+    """Download a direct video URL found by a source fallback into items.
+
+    HLS manifests are handed to yt-dlp (it demuxes them into one MP4);
+    progressive MP4s stream straight into RAM through the bounded downloader.
+    """
+    if ".m3u8" in video_url.lower():
+        with ram_tempdir() as d:
+            opts = {
+                "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+                "outtmpl": os.path.join(d, "video.%(ext)s"),
+                "format": ("bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/"
+                           "bv*[height<=720]+ba/b"),
+                "merge_output_format": "mp4", "max_filesize": MAX_UPLOAD_BYTES,
+                "socket_timeout": 15, "retries": 1, "js_runtimes": {"node": {}},
+                "concurrent_fragment_downloads": 4,
+            }
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(video_url, download=True)
+            files = sorted(f for f in glob.glob(os.path.join(d, "video.*"))
+                           if not f.endswith((".part", ".ytdl", ".json", ".temp")))
+            if not files:
+                return None
+            if os.path.getsize(files[0]) > MAX_UPLOAD_BYTES:
+                raise TooBigError()
+            with open(files[0], "rb") as f:
+                data = f.read()
+            ext = _ext(files[0]) or "mp4"
+            return {"items": [media_item(media_kind(files[0]), data, f"{name}.{ext}")],
+                    "title": None}
+    blob, ctype = fetch_limited(video_url)
+    kind = media_kind(name + ".mp4", ctype)
+    if kind not in ("video", "animation"):
+        kind = "video"
+    return {"items": [media_item(kind, blob, f"{name}.mp4")], "title": None}
+
+
+def _pinterest_video_fallback(url, opts=None):
+    """Pinterest: any pin → direct MP4 (or m3u8) from the pin page JSON.
+
+    yt-dlp's Pinterest extractor hits the fake-404 issue (#13554) on many
+    video pins; the page scan is cookie-free and works for public pins.
+    """
+    if not is_pinterest_url(url):
+        return None
+    video_url = pinterest_media_url(url)
+    if not video_url:
+        return None
+    return _source_video_item(video_url, "pinterest")
+
+
+def _x_video_fallback(url, opts=None):
+    """X/Twitter: best-bitrate MP4 of the tweet's video via fxtwitter.
+
+    Used only when yt-dlp found no formats (private/geo/syndication quirks);
+    picks the highest-bitrate variant so quality matches the post.
+    """
+    if not is_x_url(url):
+        return None
+    for video_url, _bitrate in x_video_urls(url):
+        try:
+            return _source_video_item(video_url, "x")
+        except TooBigError:
+            raise
+        except Exception as e:
+            log.info("X variant download failed (%s)", type(e).__name__)
+    return None
+
+
+def _facebook_video_fallback(url, opts=None):
+    """Facebook video/reel: direct MP4 from the page's playable_url JSON."""
+    if not (is_facebook_video(url) or is_facebook_post(url)):
+        return None
+    video_url = facebook_video_url(url, cookie_file=GALLERY_DL_COOKIE_FILE or YTDLP_COOKIE_FILE or None)
+    if not video_url:
+        return None
+    return _source_video_item(video_url, "facebook")
+
+
+def _instagram_story_fallback(url, opts=None):
+    """Instagram story: anonymous page-JSON fallback (rare public stories)."""
+    if not is_instagram_story(url):
+        return None
+    media_url = story_media_url(url)
+    if not media_url:
+        return None
+    return _source_video_item(media_url, "instagram-story")
+
+
+def _media_fallbacks(url):
+    """Ordered, source-specific fallbacks for a URL (tried only when the
+    primary yt-dlp extraction produced no files)."""
+    if is_pinterest_url(url):
+        return [_pinterest_video_fallback, _pinterest_photo]
+    if is_x_url(url):
+        return [_x_video_fallback, _x_photo_fallback]
+    if is_facebook_post(url):
+        return [_facebook_photo_fallback, _facebook_video_fallback]
+    if is_facebook_video(url):
+        return [_facebook_video_fallback]
+    if is_instagram_story(url):
+        return [_instagram_story_fallback]
+    return []
 
 
 def _media_ytdlp_once(url, proxy):
@@ -1768,47 +1985,83 @@ def _media_ytdlp_once(url, proxy):
             # Photos are video-only formats in our adapter; no audio merge needed.
             opts["format"] = "best/bestvideo"
         if is_x_url(url):
-            # X offers both direct MP4 and m3u8 HLS variants; pyTelegramBotAPI
-            # downloaders need a single direct-mp4-friendly format string.
+            # X offers both direct MP4 and m3u8 HLS variants; pick the best
+            # bitrate within the Telegram-friendly 720p cap (x_format_sort
+            # prefers real bitrate and direct HTTP over HLS).
             opts["format"] = x_format()
+            opts["format_sort"] = x_format_sort()
         if is_facebook_post(url):
             # Facebook extractor is video-only in yt-dlp; photos/albums are
             # handled via the gallery-dl fallback below.
             opts["format"] = "bv*[height<=720][ext=mp4]/b[height<=720][ext=mp4]/b"
+        info, primary_error = {}, None
         with ytdlp_options_for_url(url, opts) as cookie_opts:
-            photo = _pinterest_photo(url, cookie_opts)
-            if photo:
-                return photo
-            photo = _x_photo_fallback(url, cookie_opts)
-            if photo:
-                return photo
-            photo = _facebook_photo_fallback(url, cookie_opts)
-            if photo:
-                return photo
-            with yt_dlp.YoutubeDL(cookie_opts) as ydl:
-                if is_instagram_post(url):
-                    ydl.add_info_extractor(InstagramMediaIE(ydl))
-                    info = ydl.extract_info(url, download=True, ie_key=InstagramMediaIE.ie_key()) or {}
-                else:
-                    info = ydl.extract_info(url, download=True) or {}
-        files = sorted(f for f in glob.glob(os.path.join(d, "*"))
-                       if not f.endswith((".part", ".ytdl", ".json", ".temp"))
-                       and not re.search(r"\.f[\w-]+\.[^.]+$", f))
-        if not files:
-            formats = info.get("requested_formats") or [info]
-            size = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in formats)
-            if size > MAX_UPLOAD_BYTES:
-                raise TooBigError()
-            raise MediaError("err_download")
-        items = []
-        for path in files:
-            if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-                continue
-            with open(path, "rb") as f:
-                items.append(media_item(media_kind(path), f.read(), os.path.basename(path)))
-        if not items:
+            try:
+                with yt_dlp.YoutubeDL(cookie_opts) as ydl:
+                    if is_instagram_post(url):
+                        ydl.add_info_extractor(InstagramMediaIE(ydl))
+                        info = ydl.extract_info(url, download=True, ie_key=InstagramMediaIE.ie_key()) or {}
+                    else:
+                        info = ydl.extract_info(url, download=True) or {}
+            except Exception as e:
+                # Keep going: source-specific fallbacks below often succeed
+                # where the generic extractor fails (fake 404s, photo posts…).
+                primary_error = e
+                log.info("yt-dlp failed for %s (%s); trying source fallbacks",
+                         url, type(e).__name__)
+            files = sorted(f for f in glob.glob(os.path.join(d, "*"))
+                           if not f.endswith((".part", ".ytdl", ".json", ".temp"))
+                           and not re.search(r"\.f[\w-]+\.[^.]+$", f))
+            source_timeouts = 0
+            if not files:
+                for fallback in _media_fallbacks(url):
+                    try:
+                        result = _run_source(fallback, url, cookie_opts)
+                    except TooBigError:
+                        raise
+                    except _SourceTimeout:
+                        source_timeouts += 1
+                        continue
+                    except MediaError as e:
+                        log.info("source fallback %s: %s",
+                                 getattr(fallback, "__name__", fallback), e.key)
+                        continue
+                    except Exception as e:
+                        log.info("source fallback %s failed (%s)",
+                                 getattr(fallback, "__name__", fallback), type(e).__name__)
+                        continue
+                    if result and result.get("items"):
+                        return result
+        if files:
+            items = []
+            for path in files:
+                if os.path.getsize(path) > MAX_UPLOAD_BYTES:
+                    continue
+                with open(path, "rb") as f:
+                    items.append(media_item(media_kind(path), f.read(), os.path.basename(path)))
+            if items:
+                return {"items": items, "title": strip_emojis(info.get("title")) or None}
             raise TooBigError()
-        return {"items": items, "title": strip_emojis(info.get("title")) or None}
+        if primary_error is not None:
+            if is_instagram_story(url) and (
+                    not YTDLP_COOKIE_FILE or
+                    any(word in str(primary_error).lower()
+                        for word in ("login", "log in", "sign in", "cookie"))):
+                # Stories are almost always login-gated — say exactly that
+                # instead of a generic download error.
+                raise MediaError("err_story_login") from primary_error
+            if source_timeouts and _is_timeout_error(primary_error):
+                # every fallback hit its per-source budget and the primary error
+                # was itself a timeout — tell the user exactly that
+                raise MediaError("err_timeout") from primary_error
+            raise primary_error
+        formats = info.get("requested_formats") or [info]
+        size = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in formats)
+        if size > MAX_UPLOAD_BYTES:
+            raise TooBigError()
+        if source_timeouts:
+            raise MediaError("err_timeout")
+        raise MediaError("err_download")
 
 
 def download_media(url):
@@ -3242,6 +3495,58 @@ def help_keyboard():
     return kb
 
 
+# /help sections — every section is an inline button; tapping it edits the
+# help message in place via callback_query (see `help:<section>` below).
+HELP_SECTIONS = ("search", "download", "commands", "support")
+
+
+def _help_section_rows(kb):
+    kb.row(types.InlineKeyboardButton(t("btn_help_search"), callback_data="help:search"),
+           types.InlineKeyboardButton(t("btn_help_download"), callback_data="help:download"))
+    kb.row(types.InlineKeyboardButton(t("btn_help_commands"), callback_data="help:commands"),
+           types.InlineKeyboardButton(t("btn_help_support"), callback_data="help:support"))
+    return kb
+
+
+def help_menu_keyboard():
+    """The /help landing keyboard: four section buttons + utilities."""
+    kb = _help_section_rows(types.InlineKeyboardMarkup())
+    kb.row(SwitchInlineButton(t("btn_try_inline"), current_chat=True))
+    kb.row(SwitchInlineButton(t("btn_share_bot")),
+           types.InlineKeyboardButton(t("btn_language"), callback_data="langmenu"))
+    return kb
+
+
+def help_section_keyboard(section=None):
+    """Section view: the four sections (so the user can jump around) + back."""
+    kb = _help_section_rows(types.InlineKeyboardMarkup())
+    kb.row(types.InlineKeyboardButton(t("btn_help_back"), callback_data="help:back"))
+    kb.row(types.InlineKeyboardButton(t("btn_language"), callback_data="langmenu"))
+    return kb
+
+
+def help_section_text(section):
+    """Body of one help section (falls back to the menu for unknown ids)."""
+    if section in HELP_SECTIONS:
+        return t(f"help_body_{section}", me=esc(f"@{BOT_USERNAME}" if BOT_USERNAME else "@bot"))
+    return t("help_menu", me=esc(f"@{BOT_USERNAME}" if BOT_USERNAME else "@bot"))
+
+
+def show_help_section(call, section):
+    """Edit the help message into a section (callback_query handler body)."""
+    chat_id, message_id = call.message.chat.id, call.message.message_id
+    if section in HELP_SECTIONS:
+        text, kb = help_section_text(section), help_section_keyboard(section)
+    else:  # "back" / "menu" / anything unknown -> the section menu
+        text, kb = help_section_text(None), help_menu_keyboard()
+    if _edit_text(chat_id, message_id, text, kb):
+        return
+    try:  # message too old / edit refused — send a fresh one
+        bot.send_message(chat_id, text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+    except Exception as e:
+        log.info("help section send failed (%s)", type(e).__name__)
+
+
 def help_rich_html(user_id=None):
     """The /help body as rich HTML with buttons inside (Bot API 10.3, private chats).
 
@@ -3371,7 +3676,8 @@ if bot:
             # app language isn't uz/ru/en -> let the user pick first, the welcome follows the choice
             send_language_picker(chat_id, message.from_user)
             return
-        with_effect(bot.send_message, chat_id, welcome_text(), reply_markup=help_keyboard(), effect=EFFECT_PARTY)
+        with_effect(bot.send_message, chat_id, welcome_text(), reply_markup=help_menu_keyboard(),
+                    effect=EFFECT_PARTY)
 
     @bot.message_handler(commands=["lang", "language"])
     @localized
@@ -3384,12 +3690,14 @@ if bot:
     @guarded
     def cmd_help(message):
         chat_id = message.chat.id
-        user_id = message.from_user.id if message.from_user else None
-        # Private chats get the rich message with buttons inside; anything else (or a
-        # rejected rich send) falls back to the classic keyboard-message help.
-        if send_rich_help(chat_id, user_id):
-            return
-        send_classic_help(chat_id)
+        # /help is an inline-keyboard menu: four section buttons, each opens
+        # its own help text via callback_query (works in private and groups).
+        try:
+            bot.send_message(chat_id, help_section_text(None), reply_markup=help_menu_keyboard(),
+                             link_preview_options=NO_PREVIEW)
+        except Exception as e:
+            log.info("help menu send failed (%s); using classic help", type(e).__name__)
+            send_classic_help(chat_id)
 
     @bot.message_handler(commands=["search"])
     @localized
@@ -3554,8 +3862,12 @@ if bot:
                 bot.edit_message_text(t("lang_set"), chat_id, message_id)
             except apihelper.ApiTelegramException:
                 pass
-            with_effect(bot.send_message, chat_id, welcome_text(), reply_markup=help_keyboard(),
+            with_effect(bot.send_message, chat_id, welcome_text(), reply_markup=help_menu_keyboard(),
                         effect=EFFECT_PARTY)
+            return
+
+        if kind == "help":
+            show_help_section(call, value)
             return
 
         if kind == "ly":
@@ -3730,7 +4042,7 @@ def _miniapp_broadcast(text):
     return {"sent": sent, "failed": failed}
 
 
-_SEARCH_KEY_PREFIXES = ("search7:", "ytsearch6:", "related2:")
+_SEARCH_KEY_PREFIXES = ("search7:", "ytsearch6:", "related2:", "searchm:")
 
 
 def _miniapp_cache_clear(scope):

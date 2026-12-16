@@ -7,5 +7,7 @@ mutagen
 shazamio==0.9.0
 pyTelegramBotAPI==4.37.1
 yt-dlp[default,curl-cffi]>=2026.10.14
+# Neon PostgreSQL cache (used when DB_URL is set; see db.py)
+psycopg[binary,pool]>=3.2
 # Supported JS runtime for YouTube signature challenges (distro nodejs may be too old).
 nodejs-wheel>=22.20.0,<25
