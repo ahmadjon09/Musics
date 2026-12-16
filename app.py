@@ -72,7 +72,7 @@ from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post
                             download_facebook_photos, facebook_video_url, GalleryDlError)
 from pinterest_media import is_pinterest_url, pinterest_media_url
 from instagram_music import music_in_post, best_track_in_post
-from ranking import rank_results, relevance_score, prefer_provider, pin_exact_match
+from ranking import rank_results, relevance_score, pin_exact_match
 import status as _bot_status
 from miniapp import build_miniapp_app, parse_admin_ids
 
@@ -124,8 +124,6 @@ MAX_INPUT_SECONDS = 600
 SEARCH_LIMIT = 30
 SEARCH_CACHE_TTL = 30 * 60
 SEARCH_WAIT_SECONDS = 10
-# Once YouTube has answered, do not let a slow SoundCloud peer hide its results.
-SEARCH_GRACE_SECONDS = 0.5
 # How long the parallel search may run before it is treated as failed, and how often
 # the ephemeral search-phase draft is refreshed while waiting.
 SEARCH_JOB_TIMEOUT_SECONDS = 60
@@ -1000,12 +998,26 @@ def _merged_search_key(query, limit):
 
 
 def _order_search_results(query, tracks):
-    """Final order of a merged result list: relevance first, then the
-    SoundCloud-first provider priority (YouTube is the fallback), then the
-    exact query match pinned inside the top-3. Used by search_tracks on every
-    path — fresh searches and the merged-cache fast path — so the order is
-    identical however the answer was produced."""
-    return pin_exact_match(query, prefer_provider(rank_results(query, tracks)))
+    """Final order of a merged result list.
+
+    Both providers are mixed by relevance — the closest match comes first
+    no matter where it came from — with a SoundCloud preference on top: the
+    same song's SoundCloud copy outranks its YouTube copy (and a close
+    SoundCloud match surfaces early), while a CLEARLY better YouTube match
+    still wins. The exact query match is then pinned inside the top-3.
+    Used by search_tracks on every path — fresh searches and the
+    merged-cache fast path — so the order is identical however the answer
+    was produced."""
+    return pin_exact_match(query, rank_results(query, tracks,
+                                               provider_bonus=_soundcloud_bonus))
+
+
+def _soundcloud_bonus(track):
+    # SoundCloud preference: 20 beats YouTube's official-release signal
+    # (music_score tops out around +14) so the same song's SoundCloud copy
+    # wins — while a clearly closer YouTube match (exact +100) still ranks
+    # first, keeping the closest match at the top.
+    return 20.0 if track.get("source") == "soundcloud" else 0.0
 
 
 def search_tracks(query, limit=SEARCH_LIMIT):
@@ -1031,14 +1043,13 @@ def search_tracks(query, limit=SEARCH_LIMIT):
     }
     providers = {future: provider for provider, future in futures.items()}
     pending = set(futures.values())
-    results, successes, completed = {}, 0, set()
+    results, successes = {}, 0
     deadline = time.monotonic() + SEARCH_WAIT_SECONDS
 
     def collect(finished):
         nonlocal successes
         for future in finished:
             provider = providers[future]
-            completed.add(provider)
             try:
                 results[provider] = future.result()
                 successes += 1
@@ -1051,30 +1062,18 @@ def search_tracks(query, limit=SEARCH_LIMIT):
         if not finished:
             break
         collect(finished)
-        if "youtube" not in completed and results.get("soundcloud"):
-            # A fast SoundCloud response must not suppress YouTube music. Keep
-            # waiting for YouTube within the bounded provider window instead of
-            # returning after the short SoundCloud grace period.
-            continue
-        if not any(results.values()):
-            # Empty/failed providers must not hide a still-running provider.
-            continue
-        if pending:
-            # Give the other provider a brief chance to contribute alternatives,
-            # then return the useful results instead of waiting the full timeout.
-            grace = min(SEARCH_GRACE_SECONDS, max(0, deadline - time.monotonic()))
-            if grace:
-                finished, pending = wait(pending, timeout=grace)
-                collect(finished)
-        break
+        # Both catalogs feed the mixed relevance order, so keep waiting for
+        # the still-running provider up to the deadline — it must not be
+        # dropped after a short grace just because the other one answered
+        # first (a fast YouTube reply used to hide SoundCloud results).
     for future in pending:
         future.cancel()
         log.info("%s search timed out", providers[future])
     tracks = _merge_search_results(results.get("soundcloud", []), results.get("youtube", []), limit)
     if not successes or (not tracks and successes < len(futures)):
         raise RuntimeError("Music search unavailable or incomplete")
-    # Relevance ranking, then SoundCloud-first provider order (YouTube is the
-    # fallback), then the exact query match pinned into the top-3.
+    # Mixed relevance order (closest first, SoundCloud preferred for the
+    # same song), then the exact query match pinned into the top-3.
     tracks = _order_search_results(query, remember_tracks(tracks))
     if tracks:
         cache_set(_merged_search_key(query, limit), tracks)
@@ -1526,6 +1525,10 @@ def fetch_lyrics(artist="", title="", query=""):
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 MAX_CAROUSEL_ITEMS = 30
 MEDIA_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="media")
+# Individual carousel items (photos AND videos of one post) download in
+# parallel on their own pool: a source fallback already runs on MEDIA_POOL,
+# so nested item fetches must not compete with the fallback workers.
+ITEM_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="item")
 
 web = requests.Session()  # no SoundCloud Origin/Referer headers
 web.headers["User-Agent"] = http.headers["User-Agent"]
@@ -1617,6 +1620,27 @@ def fetch_limited(url, limit=MAX_UPLOAD_BYTES):
         return bytes(buf), r.headers.get("Content-Type", "")
 
 
+def _fetch_items_parallel(refs, build, label="carousel item"):
+    """Fetch every item of a carousel concurrently on ITEM_POOL.
+
+    Photos AND videos of a post download at the same time instead of
+    one-by-one, and the order of `refs` is preserved. `build(ref)` downloads
+    the bytes itself and returns a media_item — or None to skip the ref.
+    TooBigError (over the upload cap) propagates to the caller; any other
+    per-ref failure is logged and skipped, like the old serial loops.
+    """
+    def worker(ref):
+        try:
+            return build(ref)
+        except TooBigError:
+            raise
+        except Exception as e:
+            log.info("%s failed (%s)", label, type(e).__name__)
+            return None
+
+    return [item for item in ITEM_POOL.map(worker, refs) if item]
+
+
 def cobalt_request(url, **options):
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if COBALT_API_KEY:
@@ -1671,7 +1695,7 @@ def _media_cobalt(url):
             return {"items": [media_item(kind, blob, name)], "title": None}
         if status == "picker":
             entries = [p for p in data.get("picker") or [] if p.get("url")][:MAX_CAROUSEL_ITEMS]
-            items = [i for i in MEDIA_POOL.map(_fetch_picker_entry, range(1, len(entries) + 1), entries) if i]
+            items = [i for i in ITEM_POOL.map(_fetch_picker_entry, range(1, len(entries) + 1), entries) if i]
             if data.get("audio"):  # TikTok photo slideshows come with their sound
                 try:
                     blob, _ = fetch_limited(data["audio"])
@@ -1739,23 +1763,23 @@ def _x_photo_fallback(url, opts):
     except Exception as e:
         log.info("X photo fallback failed (%s)", type(e).__name__)
         return None
-    items, seen = [], set()
+    refs, seen = [], set()
     for img_url in urls:
         if not img_url or img_url in seen:
             continue
         seen.add(img_url)
-        try:
-            blob, ctype = fetch_limited(img_url)
-            if not ctype.lower().startswith("image/"):
-                continue
-            ext = _ext(img_url)
-            items.append(media_item("photo", blob, "x." + (ext if ext in PHOTO_EXT else "jpg")))
-            if len(items) >= MAX_CAROUSEL_ITEMS:
-                break
-        except TooBigError:
-            raise
-        except Exception as e:
-            log.info("X photo failed (%s)", type(e).__name__)
+        refs.append(img_url)
+        if len(refs) >= MAX_CAROUSEL_ITEMS:
+            break
+
+    def build(img_url):
+        blob, ctype = fetch_limited(img_url)
+        if not ctype.lower().startswith("image/"):
+            return None
+        ext = _ext(img_url)
+        return media_item("photo", blob, "x." + (ext if ext in PHOTO_EXT else "jpg"))
+
+    items = _fetch_items_parallel(refs, build, label="X photo")
     if not items:
         return None
     return {"items": items, "title": None}
@@ -1775,32 +1799,33 @@ def _facebook_photo_fallback(url, opts):
     except Exception as e:
         log.info("Facebook gallery-dl unexpected error (%s)", type(e).__name__)
         return None
-    items, seen = [], set()
+    refs, seen = [], set()
     for ref in photo_refs:
         img_url = ref.get("url")
         if not img_url or img_url in seen:
             continue
         seen.add(img_url)
-        try:
-            blob, ctype = fetch_limited(img_url)
-            if ctype.lower().startswith("video/") or _ext(img_url) in VIDEO_EXT:
-                # gallery-dl can return the post's video too — yt-dlp already
-                # failed here, so send what we got instead of dropping it.
-                ext = _ext(img_url) or "mp4"
-                items.append(media_item("video", blob, "facebook." + (ext if ext in VIDEO_EXT else "mp4")))
-            elif ctype.lower().startswith("image/"):
-                ext = _ext(ref.get("name") or img_url)
-                if ext not in PHOTO_EXT:
-                    ext = "jpg"
-                items.append(media_item("photo", blob, "facebook." + ext))
-            else:
-                continue
-            if len(items) >= MAX_CAROUSEL_ITEMS:
-                break
-        except TooBigError:
-            raise
-        except Exception as e:
-            log.info("Facebook photo failed (%s)", type(e).__name__)
+        refs.append(ref)
+        if len(refs) >= MAX_CAROUSEL_ITEMS:
+            break
+
+    def build(ref):
+        img_url = ref.get("url")
+        blob, ctype = fetch_limited(img_url)
+        if ctype.lower().startswith("video/") or _ext(img_url) in VIDEO_EXT:
+            # gallery-dl can return the post's video too — yt-dlp already
+            # failed here, so send what we got instead of dropping it.
+            ext = _ext(img_url) or "mp4"
+            return media_item("video", blob, "facebook." + (ext if ext in VIDEO_EXT else "mp4"))
+        if ctype.lower().startswith("image/"):
+            ext = _ext(ref.get("name") or img_url)
+            if ext not in PHOTO_EXT:
+                ext = "jpg"
+            return media_item("photo", blob, "facebook." + ext)
+        return None  # neither an image nor a video — skip it
+
+    # Photos and videos of the post download concurrently (ITEM_POOL).
+    items = _fetch_items_parallel(refs, build, label="Facebook photo")
     if not items:
         return None
     return {"items": items, "title": None}
@@ -2042,12 +2067,14 @@ def _media_ytdlp_once(url, proxy):
                     if result and result.get("items"):
                         return result
         if files:
-            items = []
-            for path in files:
+            # Photos and videos yt-dlp wrote are read back in parallel, in
+            # the original (sorted) order.
+            def read_item(path):
                 if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-                    continue
+                    return None
                 with open(path, "rb") as f:
-                    items.append(media_item(media_kind(path), f.read(), os.path.basename(path)))
+                    return media_item(media_kind(path), f.read(), os.path.basename(path))
+            items = [i for i in ITEM_POOL.map(read_item, files) if i]
             if items:
                 return {"items": items, "title": strip_emojis(info.get("title")) or None}
             raise TooBigError()

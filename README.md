@@ -15,8 +15,10 @@ pinned: false
 Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 
 - 🔎 Paged music search across SoundCloud and YouTube (up to 30 results), with YouTube versions
-  labelled — and **relevance-ranked**: exact title/artist matches always come first, while
-  unrequested remix/slowed/nightcore/live edits are pushed below the originals (`ranking.py`)
+  labelled — and **relevance-ranked with both providers mixed**: the closest match comes first
+  no matter where it came from, the same song's SoundCloud copy outranks its YouTube copy,
+  exact title/artist matches always stay in the top-3, while unrequested
+  remix/slowed/nightcore/live edits are pushed below the originals (`ranking.py`)
 - 🎙 Song recognition from voice messages, audio and video notes — with a cover-art card
   (album, year, genre), reactions and a message effect
 - 📥 **Downloads from links** — TikTok, Instagram (posts, Reels, **Stories**), YouTube, X/Twitter,
@@ -91,9 +93,9 @@ up to 30 results; inline search shows up to 20. Search still works if
 one provider fails, although an individual YouTube result is checked only when selected.
 YouTube search consumes yt-dlp's flat search metadata directly, without resolving every
 result into another video extraction, and stops once enough playable results are found.
-A fast SoundCloud response does not suppress YouTube music: YouTube is awaited within
-its bounded provider window. Once YouTube has answered, a slow SoundCloud request gets
-only a short grace period before the available results are shown.
+Both providers are awaited within the same bounded search window: neither a fast
+SoundCloud reply nor a fast YouTube reply may hide the other provider's results —
+the mixed list is only cut short when one provider exceeds the whole window.
 If yt-dlp cannot fetch a YouTube result, the configured cobalt instance is also tried.
 Unavailable-result markers expire after one hour instead of hiding tracks permanently;
 format-selection and network errors remain retryable rather than being marked protected.

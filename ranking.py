@@ -120,18 +120,27 @@ def relevance_score(query, track):
     return score
 
 
-def rank_results(query, tracks):
+def rank_results(query, tracks, provider_bonus=None):
     """Stable sort of `tracks` by relevance to `query` (best first).
 
-    Keeps the original order for equal scores, so the provider interleaving
-    (SoundCloud ↔ YouTube) survives inside each relevance tier.
+    Both providers (SoundCloud ↔ YouTube) are mixed by score — the closest
+    match wins regardless of where it came from. `provider_bonus`, when
+    given, is ``fn(track) -> extra score``: a small SoundCloud preference
+    makes the SoundCloud copy of the same song outrank its YouTube copy
+    while a clearly better match still wins. Equal scores keep the original
+    order (stable), so the merge interleaving survives inside each tier.
     """
     if not tracks:
         return tracks
-    scored = [(relevance_score(query, track), index, track)
-              for index, track in enumerate(tracks)]
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [track for _, _, track in scored]
+
+    def total(item):
+        index, track = item
+        bonus = provider_bonus(track) if provider_bonus else 0.0
+        return (-(relevance_score(query, track) + bonus), index)
+
+    scored = list(enumerate(tracks))
+    scored.sort(key=total)
+    return [track for _, track in scored]
 
 
 def is_exact_match(query, track):
@@ -149,30 +158,12 @@ def is_exact_match(query, track):
     return bool(q_toks) and q_toks == c_toks
 
 
-def prefer_provider(tracks, preferred=("soundcloud",)):
-    """Stable partition: results from `preferred` providers come first.
-
-    When SoundCloud has any results they lead the list — the SoundCloud copy
-    of the song the user asked for comes first — and YouTube fills in after
-    them as the fallback. With no SoundCloud results the order is untouched.
-    Order *inside* each provider group is preserved exactly as ranked.
-    """
-    if not tracks:
-        return tracks
-    preferred = {str(name).lower() for name in preferred}
-    lead, rest = [], []
-    for track in tracks:
-        source = str((track or {}).get("source") or "").lower()
-        (lead if source in preferred else rest).append(track)
-    return lead + rest
-
-
 def pin_exact_match(query, tracks, top=3):
     """Pull an exact query match back inside the top-`top` slots.
 
-    ``prefer_provider`` may push an exact YouTube match below SoundCloud
-    results; this keeps the "exact match in top-1..3" promise by moving the
-    first exact match (when it sits below the cut) to the last top slot.
+    A SoundCloud preference or the provider merge may push an exact match
+    below the cut; this keeps the "exact match in top-1..3" promise by moving
+    the first exact match (when it sits below the cut) to the last top slot.
     Nothing moves when the list is short or an exact match is already there.
     """
     if len(tracks) <= top:

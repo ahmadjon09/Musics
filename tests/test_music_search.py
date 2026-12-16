@@ -26,7 +26,7 @@ from x_media import is_x_url, x_format, x_format_sort, x_photo_urls
 from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
 from instagram_music import music_in_post, best_track_in_post
 from pinterest_media import is_pinterest_url
-from ranking import rank_results, relevance_score, prefer_provider, pin_exact_match, is_exact_match
+from ranking import rank_results, relevance_score, pin_exact_match
 
 import requests
 import yt_dlp
@@ -42,7 +42,8 @@ FUNCTIONS = {
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
     '_soundcloud_next_params', '_search_pages', '_search_api', '_search_ytdlp', 'search_soundcloud',
     'is_music_video', 'music_score', 'youtube_track_from_entry', 'inline_eligible', '_youtube_options',
-    '_search_youtube', '_merge_search_results', '_merged_search_key', '_order_search_results',
+    '_search_youtube', '_merge_search_results', '_merged_search_key',
+    '_order_search_results', '_soundcloud_bonus',
     'search_tracks', 'ram_tempdir', 'parse_m3u8', 'download_audio_direct', 'download_audio_ytdlp',
     '_download_audio_ytdlp_once', '_probe_duration', '_probe_bytes_duration', '_check_not_truncated',
     '_fetch_segment', '_availability_reason', 'download_audio', 'remember_tracks', 'get_track', 'related_tracks',
@@ -305,10 +306,10 @@ class MusicTests(unittest.TestCase):
             '_facebook_photo_fallback': Mock(return_value=None),
             '_pinterest_photo': Mock(return_value=None),
             'rank_results': rank_results, 'relevance_score': relevance_score,
-            'prefer_provider': prefer_provider, 'pin_exact_match': pin_exact_match,
+            'pin_exact_match': pin_exact_match,
             'fetch_limited': Mock(return_value=(b'video-bytes', 'video/mp4')),
             'ThreadPoolExecutor': ThreadPoolExecutor, 'PoolTimeoutError': PoolTimeoutError,
-            'MEDIA_POOL': self.pool,
+            'MEDIA_POOL': self.pool, 'ITEM_POOL': self.pool,
             'SOURCE_TIMEOUTS': {'pinterest': 45, 'x': 45, 'facebook': 60,
                                 'instagram': 45, 'default': 60},
             '_bot_status': SimpleNamespace(
@@ -331,7 +332,7 @@ class MusicTests(unittest.TestCase):
             'YOUTUBE_PROXY': '', 'WARP_MANAGER': SimpleNamespace(proxy_url=lambda: None),
             '_YTDLP_PROXY_LOGGER': SimpleNamespace(debug=Mock(), warning=Mock(), error=Mock()),
             'SEARCH_LIMIT': 30, 'SEARCH_CACHE_TTL': 1800, 'SEARCH_WAIT_SECONDS': 1,
-            'SEARCH_GRACE_SECONDS': 0.01, 'FIRST_COMPLETED': FIRST_COMPLETED, 'time': time,
+            'FIRST_COMPLETED': FIRST_COMPLETED, 'time': time,
             'SC_SEARCH_PAGES': 3, 'UNAVAILABLE_TTL': 3600, 'MAX_TRACK_SECONDS': 1200,
             'MIN_TRACK_SECONDS': 50, 'MAX_YOUTUBE_MUSIC_SECONDS': 600, 'INLINE_MAX_SECONDS': 720,
             'YOUTUBE_MUSIC_SEARCH': True,
@@ -636,10 +637,11 @@ class MusicTests(unittest.TestCase):
 
     def test_merge_and_provider_failure_do_not_hide_other_results(self):
         e = self.env
-        # Provider order: SoundCloud leads, YouTube fills in after it. The
-        # exact YouTube match ('Song' for query 'song') is then pinned into
-        # the top-3 by pin_exact_match. Ranking itself: test_ranking.py.
-        e['rank_results'] = lambda query, tracks: tracks
+        # Provider merge keeps both catalogs: the interleaved SoundCloud /
+        # YouTube order with the exact YouTube match ('Song' for query
+        # 'song') pinned into the top-3 by pin_exact_match. Ranking itself
+        # is covered by test_ranking.py.
+        e['rank_results'] = lambda query, tracks, **kwargs: tracks
         sc = e['_tracks_from_collection']([api_track(1), api_track(2), api_track(3)])
         yt = [e['youtube_track_from_entry'](youtube_entry()),
               e['youtube_track_from_entry'](youtube_entry('12345678901'))]
@@ -661,7 +663,7 @@ class MusicTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             e['search_tracks']('song')
 
-    def test_slow_soundcloud_does_not_block_youtube_results(self):
+    def test_slow_soundcloud_is_bounded_by_the_search_deadline(self):
         e = self.env
         track = e['youtube_track_from_entry'](youtube_entry())
         release = threading.Event()
@@ -673,18 +675,23 @@ class MusicTests(unittest.TestCase):
         e['_search_youtube'] = Mock(return_value=[track])
         started = time.monotonic()
         try:
+            # The still-running SoundCloud provider is waited for up to the
+            # deadline (it used to be dropped after a 0.5 s grace, which is
+            # why only YouTube results ever showed up) — and a slow peer
+            # never delays the answer past SEARCH_WAIT_SECONDS.
             self.assertEqual(e['search_tracks']('song'), [track])
-            self.assertLess(time.monotonic() - started, 0.5)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.9)
+            self.assertLess(elapsed, 1.6)
         finally:
             release.set()
 
     def test_fast_soundcloud_does_not_drop_delayed_youtube_results(self):
         e = self.env
-        e['rank_results'] = lambda query, tracks: tracks  # assert the provider interleave
+        e['rank_results'] = lambda query, tracks, **kwargs: tracks  # assert the provider merge
         soundcloud = e['_tracks_from_collection']([api_track(1)])[0]
         youtube = e['youtube_track_from_entry'](youtube_entry())
         e['SEARCH_WAIT_SECONDS'] = 1
-        e['SEARCH_GRACE_SECONDS'] = 0.01
         e['search_soundcloud'] = Mock(return_value=[soundcloud])
         def delayed_youtube(*args):
             time.sleep(0.05)
@@ -692,6 +699,26 @@ class MusicTests(unittest.TestCase):
         e['_search_youtube'] = delayed_youtube
         found = e['search_tracks']('song', limit=5)
         self.assertEqual([track['id'] for track in found], ['1', 'yt_abcdefghijk'])
+
+    def test_results_are_mixed_with_soundcloud_preferred_for_the_same_song(self):
+        e = self.env
+        # The same song on both providers → the SoundCloud copy leads and
+        # the YouTube copy follows right after (mixed list, no provider
+        # blocks); the closest SoundCloud match is next, and a clearly
+        # better YouTube match would still outrank a weaker SoundCloud one.
+        sc = e['_tracks_from_collection']([api_track(1), api_track(2)])
+        yt = [e['youtube_track_from_entry'](youtube_entry(title='Artist - Song 1'))]
+        e['search_soundcloud'] = Mock(return_value=sc)
+        e['_search_youtube'] = Mock(return_value=yt)
+        found = e['search_tracks']('artist song 1', limit=6)
+        self.assertEqual([t['id'] for t in found], ['1', 'yt_abcdefghijk', '2'])
+        self.assertEqual([t['source'] for t in found],
+                         ['soundcloud', 'youtube', 'soundcloud'])
+        # No SoundCloud results at all → YouTube simply leads.
+        self.cache.clear()
+        e['search_soundcloud'] = Mock(return_value=[])
+        found = e['search_tracks']('artist song 1', limit=6)
+        self.assertEqual([t['id'] for t in found], ['yt_abcdefghijk'])
 
     def test_empty_partial_search_reports_failure_instead_of_no_matches(self):
         e = self.env
