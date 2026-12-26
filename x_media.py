@@ -13,6 +13,8 @@ This module adds:
   * ``x_media_variants`` — best-bitrate MP4 variants of a tweet's video AND
     its GIF (``media.gif``; X stores GIFs as silent MP4s) via the public
     fxtwitter API, used when yt-dlp finds no formats (fallback only)
+  * ``x_photo_urls_fx`` — the tweet's photos in order via fxtwitter
+    (``media.photos``, full-size) — the reliable multi-photo carousel path
   * ``x_photo_urls`` — best-effort photos for photo-only posts (oEmbed
     thumbnail + the status page's pbs.twimg.com image URLs), used only as a
     fallback when no video can be extracted. This is explicitly *best
@@ -74,6 +76,26 @@ def x_format_sort():
 _FXTWITTER_API = "https://api.fxtwitter.com/status/{tweet_id}"
 
 
+def _fxtwitter_status(url, session=None, timeout=(8, 15)):
+    """Raw fxtwitter status payload (``{"tweet": {...}}``) or ``{}``.
+
+    Shared by the video-variant and photo readers. Bounded and
+    best-effort: any failure logs and returns ``{}``.
+    """
+    tid = tweet_id(url)
+    if not tid:
+        return {}
+    try:
+        resp = (session or requests.Session()).get(
+            _FXTWITTER_API.format(tweet_id=tid),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; MusicsBot/1.0)"},
+            timeout=timeout)
+        return resp.json() or {}
+    except Exception as e:
+        log.info("fxtwitter API failed (%s)", type(e).__name__)
+        return {}
+
+
 def x_media_variants(url, session=None, timeout=(8, 15)):
     """Every downloadable video/GIF variant of a tweet via the fxtwitter API.
 
@@ -86,17 +108,8 @@ def x_media_variants(url, session=None, timeout=(8, 15)):
     returns an empty list so the caller can continue with the photo
     fallback / yt-dlp / cobalt.
     """
-    tid = tweet_id(url)
-    if not tid:
-        return []
-    try:
-        resp = (session or requests.Session()).get(
-            _FXTWITTER_API.format(tweet_id=tid),
-            headers={"User-Agent": "Mozilla/5.0 (compatible; MusicsBot/1.0)"},
-            timeout=timeout)
-        data = resp.json()
-    except Exception as e:
-        log.info("fxtwitter video API failed (%s)", type(e).__name__)
+    data = _fxtwitter_status(url, session=session, timeout=timeout)
+    if not data:
         return []
     media = ((data.get("tweet") or {}).get("media") or {})
     out = []
@@ -117,6 +130,31 @@ def x_media_variants(url, session=None, timeout=(8, 15)):
                 bitrate = 0
             out.append({"url": video_url, "bitrate": bitrate, "gif": is_gif})
     out.sort(key=lambda item: item["bitrate"], reverse=True)
+    return out
+
+
+def x_photo_urls_fx(url, session=None, timeout=(8, 15)):
+    """Ordered full-size photo URLs of a tweet via fxtwitter (``media.photos``).
+
+    This is the reliable multi-photo path: the status-page HTML scrape
+    (``x_photo_urls``) depends on X serving image URLs server-side, which
+    it no longer does consistently, while fxtwitter always lists every
+    attachment in order. pbs.twimg.com URLs get ``name=orig`` appended
+    when they carry no size parameter, so carousels arrive full-size.
+    Returns ``[]`` on any failure.
+    """
+    data = _fxtwitter_status(url, session=session, timeout=timeout)
+    media = ((data.get("tweet") or {}).get("media") or {})
+    out = []
+    for photo in media.get("photos") or []:
+        if not isinstance(photo, dict):
+            continue
+        url = photo.get("url") or ((photo.get("formats") or {}).get("jpeg"))
+        if not url:
+            continue
+        if "pbs.twimg.com" in url and "name=" not in url:
+            url += ("&" if "?" in url else "?") + "name=orig"
+        out.append(url)
     return out
 
 

@@ -1,10 +1,12 @@
 """Convert any short video into a Telegram round video (video_note).
 
-Telegram video notes are square, muted, and — for anything a client
-records — at most a minute long. The bot-side conversion is a single
-ffmpeg pass: take at most the first CIRCLE_MAX_SECONDS, center-crop to a
-square, scale to CIRCLE_SIZE, force 30 fps, drop the audio track, H.264
-``yuv420p`` (plays in every Telegram client).
+Telegram video notes are square and — for anything a client records —
+at most a minute long. The bot-side conversion is a single ffmpeg pass:
+take at most the first CIRCLE_MAX_SECONDS, center-crop to a square, scale
+to CIRCLE_SIZE, force 30 fps, H.264 ``yuv420p`` (plays in every Telegram
+client). The SOUND IS KEPT (AAC): clients start circles muted, but the
+track is there — tap the note and the sound plays. Dropping it with ``-an``
+was a bug users heard immediately on voice-y clips.
 
 Dimensions/duration come from `media_probe` header parsing (no full decode,
 no extra ffprobe spawn in the common case); when the probe knows nothing,
@@ -67,9 +69,11 @@ def make_circle(data, timeout=120):
         with open(src, "wb") as f:
             f.write(data)
         cmd = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", src,
-               "-t", str(CIRCLE_MAX_SECONDS), "-vf", vf, "-an",
+               "-t", str(CIRCLE_MAX_SECONDS), "-vf", vf,
+               "-map", "0:v:0", "-map", "0:a:0?",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-               "-pix_fmt", "yuv420p", "-movflags", "+faststart", dst]
+               "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+               "-movflags", "+faststart", dst]
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=timeout)
         except Exception as e:

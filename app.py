@@ -67,7 +67,8 @@ from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
 from instagram_media import (InstagramMediaIE, is_instagram_post, is_instagram_story,
                              story_media_url)
-from x_media import is_x_url, x_format, x_format_sort, x_media_variants, x_photo_urls
+from x_media import (is_x_url, x_format, x_format_sort, x_media_variants,
+                     x_photo_urls, x_photo_urls_fx)
 from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post,
                             download_facebook_photos, facebook_video_url, GalleryDlError)
 from pinterest_media import is_pinterest_url, pinterest_media_url
@@ -1693,16 +1694,31 @@ def cobalt_request(url, **options):
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if COBALT_API_KEY:
         headers["Authorization"] = f"Api-Key {COBALT_API_KEY}"
-    body = {"url": url, "videoQuality": "720", "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
+    body = {"url": url, "videoQuality": "720", "youtubeVideoCodec": "h264", "filenameStyle": "basic",
+            # Server-side tunnel/remux (never bounce streams back at us) and
+            # no HEVC (Telegram clients refuse it in videos sent by bots).
+            "localProcessing": "disabled", "allowH265": False}
     body.update(options)
-    r = web.post(COBALT_API_URL, json=body, headers=headers, timeout=(10, 60))
-    try:
-        data = r.json()
-    except ValueError:
-        raise RuntimeError(f"cobalt returned HTTP {r.status_code}") from None
-    if data.get("status") == "error":
-        raise CobaltError((data.get("error") or {}).get("code") or "error.unknown")
-    return data
+    last_error = None
+    for attempt in range(2):  # one retry on transient transport/5xx failures
+        try:
+            r = web.post(COBALT_API_URL, json=body, headers=headers, timeout=(10, 60))
+        except requests.RequestException as e:
+            last_error = e
+            time.sleep(0.5)
+            continue
+        if r.status_code >= 500 and attempt == 0:
+            last_error = RuntimeError(f"cobalt HTTP {r.status_code}")
+            time.sleep(0.5)
+            continue
+        try:
+            data = r.json()
+        except ValueError:
+            raise RuntimeError(f"cobalt returned HTTP {r.status_code}") from None
+        if data.get("status") == "error":
+            raise CobaltError((data.get("error") or {}).get("code") or "error.unknown")
+        return data
+    raise RuntimeError(f"cobalt request failed ({type(last_error).__name__})") from last_error
 
 
 PICKER_KINDS = {"photo": "photo", "video": "video", "gif": "animation"}
@@ -1763,8 +1779,54 @@ def _media_cobalt(url):
             if not items:
                 raise MediaError("err_nothing")
             return {"items": items, "title": None}
+        if status == "local-processing":
+            return _media_cobalt_local(data)
         raise RuntimeError(f"unexpected cobalt status: {status}")
     raise TooBigError()
+
+
+def _media_cobalt_local(data):
+    """Cobalt ``local-processing`` response (docs: type merge/mute/audio/gif/
+    remux, ``tunnel`` URL array, ``output.filename``): the instance hands us
+    streams to finish locally. Our requests ask for server tunnels, so this
+    is a safety net for instances that answer local-processing anyway —
+    merge/remux happens in one ffmpeg pass."""
+    tunnels = [u for u in data.get("tunnel") or [] if u]
+    output = data.get("output") or {}
+    filename = output.get("filename") or "download"
+    kind = data.get("type")
+    if not tunnels:
+        raise RuntimeError("cobalt local-processing without tunnels")
+    if kind == "merge" and len(tunnels) >= 2:
+        with ram_tempdir() as d:
+            vpath, apath = os.path.join(d, "video"), os.path.join(d, "audio")
+            dst = os.path.join(d, "merged.mp4")
+            for path, url in ((vpath, tunnels[0]), (apath, tunnels[1])):
+                blob, _ = fetch_limited(url)
+                with open(path, "wb") as f:
+                    f.write(blob)
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", vpath, "-i", apath,
+                            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                            "-movflags", "+faststart", dst], check=True, capture_output=True)
+            with open(dst, "rb") as f:
+                blob = f.read()
+        return {"items": [media_item("video", blob, filename if _ext(filename) else "merged.mp4")],
+                "title": None}
+    blob, ctype = fetch_limited(tunnels[0])
+    if kind == "remux":
+        with ram_tempdir() as d:
+            src, dst = os.path.join(d, "in"), os.path.join(d, "out.mp4")
+            with open(src, "wb") as f:
+                f.write(blob)
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
+                            "-c", "copy", "-movflags", "+faststart", dst],
+                           check=True, capture_output=True)
+            with open(dst, "rb") as f:
+                blob = f.read()
+        return {"items": [media_item("video", blob, filename if _ext(filename) else "video.mp4")],
+                "title": None}
+    sniffed = sniff_kind(blob) or media_kind(filename, ctype)
+    return {"items": [media_item(sniffed, blob, filename)], "title": None}
 
 
 def _ytdlp_error(e):
@@ -1813,11 +1875,13 @@ def _pinterest_photo(url, opts):
 
 
 def _x_photo_fallback(url, opts):
-    """Photo-only X posts: yt-dlp finds no video formats; try oEmbed/status-page photos."""
+    """Photo-only X posts (incl. multi-photo carousels): yt-dlp finds no
+    video formats. Try fxtwitter's media.photos first (ordered, full-size,
+    reliable), then the oEmbed/status-page scrape."""
     if not is_x_url(url):
         return None
     try:
-        urls = x_photo_urls(url)
+        urls = x_photo_urls_fx(url) or x_photo_urls(url)
     except Exception as e:
         log.info("X photo fallback failed (%s)", type(e).__name__)
         return None
@@ -2331,11 +2395,17 @@ def to_mp3(data):
 
 def _audio_cobalt(url):
     # Cobalt accepts 256 or 128 kbps, but not 192; proxy YouTube media on the
-    # same host that obtained the signed stream URL.
+    # same host that obtained the signed stream URL and prefer its
+    # higher-quality YouTube audio when available (youtubeBetterAudio).
+    extra = {"alwaysProxy": True, "youtubeBetterAudio": True} if is_youtube_url(url) else {}
     data = cobalt_request(url, downloadMode="audio", audioFormat="mp3", audioBitrate="256",
-                          tiktokFullAudio=True, **({"alwaysProxy": True} if is_youtube_url(url) else {}))
+                          tiktokFullAudio=True, **extra)
     if data.get("status") in ("tunnel", "redirect"):
         return fetch_limited(data["url"])[0]
+    if data.get("status") == "local-processing":
+        tunnels = [u for u in data.get("tunnel") or [] if u]
+        if tunnels:
+            return fetch_limited(tunnels[0])[0]
     if data.get("status") == "picker" and data.get("audio"):
         return fetch_limited(data["audio"])[0]
     raise MediaError("err_audio")
@@ -3353,11 +3423,12 @@ def recognize(chat_id, reply_to, cache_id, load_file, react_on=None):
     try:
         if cached.get("cover"):
             with_effect(bot.send_photo, chat_id, cached["cover"], caption=card, reply_parameters=reply,
-                        effect=EFFECT_FIRE)
+                        reply_markup=effects_keyboard(cache_id), effect=EFFECT_FIRE)
         else:
-            with_effect(bot.send_message, chat_id, card, reply_parameters=reply, effect=EFFECT_FIRE)
+            with_effect(bot.send_message, chat_id, card, reply_parameters=reply,
+                        reply_markup=effects_keyboard(cache_id), effect=EFFECT_FIRE)
     except Exception:
-        bot.send_message(chat_id, card)
+        bot.send_message(chat_id, card, reply_markup=effects_keyboard(cache_id))
     # Fallback chain over Artist+Title / Title / ISRC (MusicBrainz): the first
     # query that actually yields a downloadable file wins — it runs in parallel.
     send_search(chat_id, f"{cached['artist']} {cached['title']}",
@@ -3377,6 +3448,9 @@ def handle_identify(message, file_id, file_unique_id, file_size):
     if file_size and file_size > MAX_GETFILE_BYTES and cache_get("shazam:" + file_unique_id) is None:
         bot.reply_to(message, t("file_too_big_20"))
         return
+    # Remember the source file so the recognition card's effect buttons can
+    # re-process the ORIGINAL upload without asking the user to resend it.
+    cache_set("fxfile:" + file_unique_id, file_id)
     recognize(message.chat.id, message.message_id, file_unique_id, telegram_file_loader(file_id),
               react_on=message.message_id)
 
@@ -3817,6 +3891,36 @@ def run_audio_effect(message, effect):
         bot.send_audio(message.chat.id, audio, caption=t(f"fx_{effect}"),
                        reply_parameters=reply_params(replied.message_id),
                        timeout=UPLOAD_TIMEOUT)
+
+
+def effects_keyboard(cache_id):
+    """Effect buttons under the recognition card (user-sent audio/video)."""
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton(t("btn_fx_slow"), callback_data=f"fxs:{cache_id}"),
+           types.InlineKeyboardButton(t("btn_fx_nightcore"), callback_data=f"fxn:{cache_id}"),
+           types.InlineKeyboardButton(t("btn_fx_bass"), callback_data=f"fxb:{cache_id}"))
+    return kb
+
+
+def run_card_effect(chat_id, reply_to, effect, cache_id):
+    """Effect button on the recognition card: process the ORIGINAL file the
+    user sent (its file_id was cached in handle_identify) and reply with
+    the effected MP3 right under the card — no re-sending, no typing."""
+    file_id = cache_get("fxfile:" + cache_id, ttl=None)
+    if not file_id:
+        bot.send_message(chat_id, t("fx_gone"), reply_parameters=reply_params(reply_to))
+        return
+    try:
+        data = apply_effect(_telegram_media_bytes(file_id), effect)
+    except Exception as e:
+        log.info("card effect %s failed (%s)", effect, type(e).__name__)
+        bot.send_message(chat_id, t("effect_failed"), reply_parameters=reply_params(reply_to))
+        return
+    audio = io.BytesIO(data)
+    audio.name = f"{effect}.mp3"
+    with chat_action(chat_id, "upload_audio"):
+        bot.send_audio(chat_id, audio, caption=t(f"fx_{effect}"),
+                       reply_parameters=reply_params(reply_to), timeout=UPLOAD_TIMEOUT)
 
 
 def run_sticker(message):
@@ -4382,7 +4486,7 @@ if bot:
         # Answer EVERY callback immediately (with retry): the download below can
         # take a minute, and answering only afterwards is what caused the
         # "query too old" / read-timeout errors in the logs.
-        if kind in ("il", "dl", "fm", "ma", "vc"):
+        if kind in ("il", "dl", "fm", "ma", "vc", "fxs", "fxn", "fxb"):
             safe_answer_callback(call, t("loading"))
         elif kind == "sim":
             safe_answer_callback(call, t("loading"))
@@ -4422,6 +4526,10 @@ if bot:
             return
         if kind == "sim":
             send_similar(chat_id, value)
+            return
+        if kind in ("fxs", "fxn", "fxb"):
+            run_card_effect(chat_id, message_id,
+                            {"fxs": "slow", "fxn": "nightcore", "fxb": "bass"}[kind], value)
             return
         if kind == "fm":
             find_music_in_post(call.message, value)

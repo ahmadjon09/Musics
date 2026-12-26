@@ -223,5 +223,41 @@ class InfoQrCoinTests(unittest.TestCase):
                 self.assertIn(app.coin_flip(), ("coin_heads", "coin_tails"))
 
 
+class CardEffectTests(unittest.TestCase):
+    """Effect buttons under the recognition card (user-sent audio)."""
+
+    def test_effects_keyboard_callback_data(self):
+        with patch.object(app, "t", lambda key, **kw: key):
+            kb = app.effects_keyboard("UID123")
+        datas = [b.callback_data for b in kb.inline_keyboard[0]]
+        self.assertEqual(datas, ["fxs:UID123", "fxn:UID123", "fxb:UID123"])
+
+    def test_run_card_effect_processes_original_file(self):
+        import contextlib
+        bot = Mock()
+        with patch.object(app, "bot", bot), \
+                patch.object(app, "t", lambda key, **kw: key), \
+                patch.object(app, "cache_get", return_value="FILE_ID"), \
+                patch.object(app, "_telegram_media_bytes", return_value=b"src"), \
+                patch.object(app, "apply_effect", return_value=b"mp3") as apply_mock, \
+                patch.object(app, "chat_action", lambda *a, **k: contextlib.nullcontext()):
+            app.run_card_effect(123, 55, "slow", "UID1")
+        apply_mock.assert_called_once_with(b"src", "slow")
+        self.assertEqual(bot.send_audio.call_count, 1)
+        self.assertEqual(bot.send_audio.call_args.kwargs["caption"], "fx_slow")
+        self.assertEqual(bot.send_message.call_count, 0)
+
+    def test_run_card_effect_missing_file_id(self):
+        bot = Mock()
+        with patch.object(app, "bot", bot), \
+                patch.object(app, "t", lambda key, **kw: key), \
+                patch.object(app, "cache_get", return_value=None), \
+                patch.object(app, "apply_effect") as apply_mock:
+            app.run_card_effect(123, 55, "bass", "UID1")
+        apply_mock.assert_not_called()
+        self.assertEqual(bot.send_audio.call_count, 0)
+        bot.send_message.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

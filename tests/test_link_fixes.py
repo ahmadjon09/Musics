@@ -139,5 +139,87 @@ class XGifVariantTests(unittest.TestCase):
         self.assertEqual(variants[0]["bitrate"], 256000)
 
 
+class XFxtwitterPhotosTests(unittest.TestCase):
+    def test_photos_in_order_full_size(self):
+        payload = {"tweet": {"media": {"photos": [
+            {"type": "photo", "url": "https://pbs.twimg.com/media/AAA.jpg", "width": 100, "height": 50},
+            {"type": "photo", "url": "https://pbs.twimg.com/media/BBB.jpg?format=jpg&name=small",
+             "width": 100, "height": 50},
+            {"type": "photo", "formats": {"jpeg": "https://pbs.twimg.com/media/CCC.jpg?format=jpg"},
+             "width": 100, "height": 50},
+        ]}}}
+        urls = x_media.x_photo_urls_fx("https://x.com/u/status/42", session=_session(payload))
+        self.assertEqual(urls, [
+            "https://pbs.twimg.com/media/AAA.jpg?name=orig",
+            "https://pbs.twimg.com/media/BBB.jpg?format=jpg&name=small",
+            "https://pbs.twimg.com/media/CCC.jpg?format=jpg&name=orig",
+        ])
+
+    def test_no_photos_is_empty_list(self):
+        payload = {"tweet": {"media": {"video": {"variants": []}}}}
+        self.assertEqual(
+            x_media.x_photo_urls_fx("https://x.com/u/status/42", session=_session(payload)), [])
+
+
+class CobaltLocalProcessingTests(unittest.TestCase):
+    def _fake_run(self, payload):
+        def fake_run(cmd, **kwargs):
+            with open(cmd[-1], "wb") as f:
+                f.write(payload)
+            return Mock(returncode=0)
+        return fake_run
+
+    def test_merge_two_tunnels(self):
+        fetched = []
+        def fake_fetch(url):
+            fetched.append(url)
+            return (b"stream", "video/mp4")
+        with patch.object(app, "fetch_limited", fake_fetch), \
+                patch.object(app.subprocess, "run", self._fake_run(b"merged")):
+            result = app._media_cobalt_local({
+                "type": "merge", "tunnel": ["http://v", "http://a"],
+                "output": {"filename": "clip.mp4"}})
+        self.assertEqual(fetched, ["http://v", "http://a"])
+        item = result["items"][0]
+        self.assertEqual((item["kind"], item["data"], item["name"]), ("video", b"merged", "clip.mp4"))
+
+    def test_remux_single_tunnel(self):
+        with patch.object(app, "fetch_limited", return_value=(b"webm", "video/webm")), \
+                patch.object(app.subprocess, "run", self._fake_run(b"mp4bytes")):
+            result = app._media_cobalt_local({
+                "type": "remux", "tunnel": ["http://v"],
+                "output": {"filename": "clip.mp4"}})
+        item = result["items"][0]
+        self.assertEqual((item["kind"], item["data"]), ("video", b"mp4bytes"))
+
+    def test_no_tunnels_raises(self):
+        with self.assertRaises(RuntimeError):
+            app._media_cobalt_local({"type": "merge", "tunnel": []})
+
+
+class CobaltRequestRetryTests(unittest.TestCase):
+    def _resp(self, code, payload):
+        return Mock(status_code=code, json=lambda: payload)
+
+    def test_5xx_retried_once(self):
+        ok = self._resp(200, {"status": "tunnel", "url": "http://x", "filename": "a.mp4"})
+        bad = self._resp(500, {"status": "error", "error": {"code": "error.unknown"}})
+        with patch.object(app.web, "post", side_effect=[bad, ok]) as post:
+            self.assertEqual(app.cobalt_request("https://example.com/v")["status"], "tunnel")
+        self.assertEqual(post.call_count, 2)
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["localProcessing"], "disabled")
+        self.assertFalse(body["allowH265"])
+
+    def test_youtube_audio_requests_better_audio(self):
+        with patch.object(app, "cobalt_request",
+                          return_value={"status": "tunnel", "url": "http://x"}) as req, \
+                patch.object(app, "fetch_limited", return_value=(b"mp3", "audio/mpeg")):
+            self.assertEqual(app._audio_cobalt("https://www.youtube.com/watch?v=abc"), b"mp3")
+        kwargs = req.call_args.kwargs
+        self.assertTrue(kwargs.get("youtubeBetterAudio"))
+        self.assertTrue(kwargs.get("alwaysProxy"))
+
+
 if __name__ == "__main__":
     unittest.main()

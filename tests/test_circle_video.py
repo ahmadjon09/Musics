@@ -59,7 +59,8 @@ class MakeCircleTests(unittest.TestCase):
         cmd = captured["cmd"]
         self.assertIn("-t", cmd)
         self.assertEqual(cmd[cmd.index("-t") + 1], str(circle_video.CIRCLE_MAX_SECONDS))
-        self.assertIn("-an", cmd)  # video notes are muted
+        self.assertNotIn("-an", cmd)  # sound is KEPT (clients start muted, tap = sound)
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
         self.assertIn("libx264", cmd)
         vf = cmd[cmd.index("-vf") + 1]
         self.assertIn("scale=512:512", vf)
