@@ -618,6 +618,9 @@ mod tests {
         let mut expected: Vec<usize> = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.trim_end();
+            if line.starts_with('#') {
+                continue;
+            }
             if line.is_empty() {
                 if !tracks.is_empty() {
                     assert_eq!(rank(&query, &tracks), expected, "query={:?}", query);
