@@ -1,0 +1,100 @@
+name: Deploy Kuyim bot (tgcloud)
+
+# Deploys Kuyim/bot to Telegram Serverless on every push to main that
+# touches the bot. Secrets/variables (Settings -> Secrets and variables
+# -> Actions):
+#   TG_CLOUD         repository secret — CLI access token from
+#                    @BotFather -> KuyimUZbot -> Serverless -> CLI Access
+#                    (format app<id>:<secret>; NOT the Bot API token).
+#                    Mapped to the CLI's TGCLOUD_TOKEN env var below and
+#                    never printed, echoed, or written to disk.
+#   KUYIM_API_TOKEN  repository secret — shared secret for the audio
+#                    engine API (same value as the HF Space secret).
+#   SPACE_URL        repository variable — public Space URL,
+#                    e.g. https://ahmadjon09-kuyim.hf.space
+#   ADMIN_IDS        repository variable — comma-separated admin user ids.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Kuyim/bot/**"
+      - ".github/workflows/deploy-tgcloud.yml"
+  workflow_dispatch:
+    inputs:
+      migrate_mode:
+        description: "Schema migration after pushing schema.js"
+        type: choice
+        options: [safe, dry-run, yes]
+        default: safe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tgcloud-deploy
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Kuyim/bot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Kuyim/bot/package-lock.json
+      - run: npm ci
+      - name: Generate config (empty values are fine for checks)
+        run: node scripts/gen-config.mjs
+      - run: npm run check
+      - run: npm test
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Kuyim/bot
+    env:
+      # The CLI reads its token ONLY from TGCLOUD_TOKEN in CI (or the
+      # local .tgcloud/credentials from `tgcloud login`). Keep it in
+      # env for the whole job; never add --debug or echo it.
+      TGCLOUD_TOKEN: ${{ secrets.TG_CLOUD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Kuyim/bot/package-lock.json
+      - run: npm ci
+      - name: Generate lib/config.js from secrets (not logged)
+        env:
+          SPACE_URL: ${{ vars.SPACE_URL }}
+          KUYIM_API_TOKEN: ${{ secrets.KUYIM_API_TOKEN }}
+          ADMIN_IDS: ${{ vars.ADMIN_IDS }}
+        run: node scripts/gen-config.mjs
+      - name: Sync local snapshot from the cloud
+        # Stateless runners start without .tgcloud/ state; fetch makes
+        # the concurrency check compare against the real cloud revision.
+        continue-on-error: true
+        run: npx tgcloud fetch
+      - name: Report pending schema changes (dry run)
+        continue-on-error: true
+        run: npx tgcloud migrate --local --dry-run
+      - name: Deploy schema.js
+        run: npx tgcloud push tgcloud/schema.js
+      - name: Apply schema migration
+        run: |
+          case "${{ inputs.migrate_mode || 'safe' }}" in
+            dry-run) npx tgcloud migrate --dry-run ;;
+            yes)     npx tgcloud migrate --yes ;;
+            *)       npx tgcloud migrate --safe ;;
+          esac
+      - name: Deploy bot modules
+        run: npx tgcloud push
