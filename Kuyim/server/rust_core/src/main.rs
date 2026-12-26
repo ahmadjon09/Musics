@@ -287,7 +287,8 @@ fn rank(query: &str, tracks: &[Track]) -> Vec<usize> {
 }
 
 fn cmd_rank(query: &str) {
-    let raw = String::from_utf8_lossy(&read_stdin());
+    let input = read_stdin();
+    let raw = String::from_utf8_lossy(&input);
     let mut tracks: Vec<Track> = Vec::new();
     for line in raw.lines() {
         if line.is_empty() {
