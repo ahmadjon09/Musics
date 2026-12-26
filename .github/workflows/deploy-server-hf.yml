@@ -48,6 +48,10 @@ jobs:
           HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
           HF_OLD_SPACE_ID: ${{ vars.HF_OLD_SPACE_ID }}
         run: |
+          if [ -n "$HF_SPACE_ID" ] && [ -n "$HF_OLD_SPACE_ID" ] && [ "$HF_SPACE_ID" = "$HF_OLD_SPACE_ID" ]; then
+            echo "::error::HF_SPACE_ID and HF_OLD_SPACE_ID point to the SAME Space. The engine and the old-bot redirector must live on DIFFERENT Spaces — deploying the engine over the old bot's Space kills the old bot without a redirector. Fix the variables and re-run."
+            exit 1
+          fi
           if [ "$TARGET" = "redirect" ]; then
             echo "prefix=Kuyim/redirect-bot" >> "$GITHUB_OUTPUT"
             echo "space_id=$HF_OLD_SPACE_ID" >> "$GITHUB_OUTPUT"

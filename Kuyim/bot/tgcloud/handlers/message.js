@@ -39,14 +39,23 @@ async function showHelp(chatId, lang) {
   });
 }
 
+async function engineStatusLine() {
+  const url = (await server.spaceUrl().catch(() => '')) || '—';
+  try {
+    const h = await server.health();
+    return `${url} · token ${h.api_token_configured ? 'set' : 'MISSING'} · engine ok`;
+  } catch {
+    return `${url} · engine unreachable`;
+  }
+}
+
 async function adminPanelText(lang) {
   const maint = await store.maintenanceOn();
-  const space = (await server.spaceUrl().catch(() => '')) || '—';
   return t(lang, 'admin_panel', {
     state: maint ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off'),
     users: await store.countUsers(),
     cache: await store.countCache(),
-    space: esc(space),
+    space: esc(await engineStatusLine()),
     profile: await botsetup.botProfileVersion(),
   });
 }
@@ -68,7 +77,14 @@ export default async function (message) {
 
   const row = await flow.ensureUser(user);
   const lang = flow.langOf(row, user);
-  const admin = await flow.isAdminUser(row, user);
+  let admin = await flow.isAdminUser(row, user);
+
+  // First-admin claim (private chat only): if no admin was configured
+  // (ADMIN_IDS empty), /admin or /setupbot promotes the sender so the
+  // bot can never deadlock with zero admins.
+  if (!admin && command && (command.name === 'setupbot' || command.name === 'admin')) {
+    admin = await flow.tryClaimAdmin(user, message.chat);
+  }
 
   // The bot configures its own profile (names, localized descriptions
   // and commands) the first time an admin talks to it — and after every
@@ -203,7 +219,11 @@ export default async function (message) {
       case 'ping': {
         try {
           const h = await server.health();
-          await flow.safeSend(chatId, t(lang, 'ping_ok', { core: h.core, yt: h.yt_dlp }));
+          let text = t(lang, 'ping_ok', { core: h.core, yt: h.yt_dlp });
+          if (h.api_token_configured === false) {
+            text += `\n${t(lang, 'ping_token_missing')}`;
+          }
+          await flow.safeSend(chatId, text);
         } catch {
           await flow.safeSend(chatId, t(lang, 'ping_fail'));
         }

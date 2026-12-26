@@ -19,12 +19,19 @@ import { esc, t } from '../lib/text.js';
 
 async function panelText(lang) {
   const maint = await store.maintenanceOn();
-  const space = (await server.spaceUrl().catch(() => '')) || '—';
+  const url = (await server.spaceUrl().catch(() => '')) || '—';
+  let status;
+  try {
+    const h = await server.health();
+    status = `${url} · token ${h.api_token_configured ? 'set' : 'MISSING'} · engine ok`;
+  } catch {
+    status = `${url} · engine unreachable`;
+  }
   return t(lang, 'admin_panel', {
     state: maint ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off'),
     users: await store.countUsers(),
     cache: await store.countCache(),
-    space: esc(space),
+    space: esc(status),
     profile: await botsetup.botProfileVersion(),
   });
 }

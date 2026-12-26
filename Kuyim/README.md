@@ -370,3 +370,22 @@ curl -H "Authorization: Bearer $KUYIM_API_TOKEN" \
   in-memory — a Space restart invalidates `sid`s until the bot
   re-registers (it carries full public tracks in its DB, so this is
   automatic).
+
+## 10. Troubleshooting ("bot is silent / search fails / commands missing")
+
+The bot (tgcloud), the engine (HF Space) and the redirector (old Space)
+are **three separate deployments with three separate configs**. Most
+"outages" are exactly one missing value in exactly one of them:
+
+| Symptom | Check |
+|---|---|
+| Search / recognize / links fail in the new bot, but the Space page itself loads | `KUYIM_API_TOKEN` must exist **twice, with the same value**: the HF Space secret (engine) **and** the GitHub Actions secret (CI bakes it into the deployed bot bundle). If only one is set you get 401s everywhere. Changing it requires a **redeploy** of the bot (re-run `deploy-tgcloud` workflow) — the already-deployed bundle does not change by itself. `/ping` in chat shows "token MISSING" when the Space side is unset; the deploy workflow now fails fast when the GitHub side is unset. |
+| Everything answers "not configured" | `SPACE_URL` GitHub variable missing or wrong. Must be exactly `https://<user>-<space>.hf.space` (no `/api` suffix). `/admin` panel shows the effective engine URL + token + reachability. |
+| `/admin` says "Admins only", bot commands/descriptions never appeared | `ADMIN_IDS` variable empty/wrong (your numeric Telegram id, e.g. from @userinfobot). Fallback: with **no** admins configured anywhere, the first `/setupbot` (or `/admin`) sent in a **private** chat claims admin and auto-applies the bot profile (names, localized descriptions + commands). Telegram may cache command lists per chat — reopen the chat after setup. |
+| Old bot stopped answering entirely | The old bot's Space must run `redirect-bot/` (workflow dispatch `deploy-server-hf` → target `redirect`) with secret `BOT_TOKEN` = the **old** bot token. `HF_SPACE_ID` (engine) and `HF_OLD_SPACE_ID` (redirector) must be **different** Spaces — the workflow now refuses to deploy when they are equal. The redirector's Space page shows "BOT_TOKEN secret is NOT set" when idle. |
+| Music links work but X/Threads video links fail | Token/URL are fine then; the usual cause is a login-required post (Instagram/Threads cookies via `YTDLP_COOKIE_FILE`), a deleted/private post, or region blocking. Check the Space logs for the provider error... |
+| Search works, one specific track fails | Protected/DRM/region-locked version — pick another result (the bot already hides known-protected ones). |
+
+Quick in-chat self-checks: `/ping` (engine reachable + token state),
+`/admin` (engine URL, token set?, profile version, user/cache counts),
+`/setupbot` (re-apply names/descriptions/commands).

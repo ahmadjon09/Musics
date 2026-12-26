@@ -29,6 +29,10 @@ export function isAdminId(userId) {
   return ADMIN_IDS.includes(Number(userId));
 }
 
+export function hasAdminConfig() {
+  return ADMIN_IDS.length > 0;
+}
+
 export async function spaceUrl() {
   const override = await store.getSetting('space_url');
   return (override || SPACE_URL || '').replace(/\/+$/, '');

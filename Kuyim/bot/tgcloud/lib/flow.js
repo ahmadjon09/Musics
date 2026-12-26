@@ -17,6 +17,7 @@ import {
   TRACKS_PER_PAGE,
 } from './keyboards.js';
 import {
+  canClaimAdmin,
   chunkText,
   esc,
   findUrl,
@@ -56,6 +57,25 @@ export function langOf(row, user) {
 
 export async function isAdminUser(row, user) {
   return Boolean(row?.isAdmin) || server.isAdminId(user?.id);
+}
+
+// First-admin claim: when no admin is configured anywhere (ADMIN_IDS
+// empty in CI and no DB admin), the first user who sends /admin or
+// /setupbot in a private chat becomes admin. Locked forever after.
+export async function tryClaimAdmin(user, chat) {
+  if (!user?.id) return false;
+  const hasDbAdmin = await store.hasAnyAdmin().catch(() => false);
+  if (!canClaimAdmin({
+    hasConfigAdmins: server.hasAdminConfig(),
+    hasDbAdmin,
+    priv: isPrivateChat(chat),
+  })) {
+    return false;
+  }
+  await ensureUser(user);
+  await store.promoteUser(user.id);
+  console.warn(`admin claimed by user ${user.id} (no admins were configured)`);
+  return true;
 }
 
 export async function safeSend(chatId, text, extra = {}) {

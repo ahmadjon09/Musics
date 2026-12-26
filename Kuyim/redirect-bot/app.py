@@ -17,7 +17,12 @@ import time
 
 import requests
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or ""
+BOT_TOKEN = (
+    os.environ.get("BOT_TOKEN")
+    or os.environ.get("OLD_BOT_TOKEN")
+    or os.environ.get("TELEGRAM_BOT_TOKEN")
+    or ""
+)
 NEW_BOT_USERNAME = (os.environ.get("NEW_BOT_USERNAME") or "KuyimUZbot").lstrip("@")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -56,8 +61,12 @@ def _post(method, payload=None, timeout=30):
 
 def poll_forever():
     if not BOT_TOKEN:
-        print("BOT_TOKEN is not set — redirect bot idle", flush=True)
+        print("ERROR: no bot token found in env (looked for BOT_TOKEN, "
+              "OLD_BOT_TOKEN, TELEGRAM_BOT_TOKEN). Set the OLD bot's token "
+              "as this Space's BOT_TOKEN secret — the redirector stays "
+              "idle and the old bot appears dead until then.", flush=True)
         return
+    print(f"redirect poll starting for @{NEW_BOT_USERNAME}", flush=True)
     try:
         _post("deleteWebhook", {"drop_pending_updates": True})
     except Exception as e:  # webhook may not be set; polling still works
@@ -96,7 +105,10 @@ try:  # Gradio Space status page (the polling thread above does the work)
         gr.Markdown(f"# 👋 Redirect bot\n\nOld bot → **@{NEW_BOT_USERNAME}**\n\n"
                     "Anyone writing to the old bot gets a 'we moved' message. "
                     "Set `BOT_TOKEN` (old bot token) in the Space secrets.")
-        gr.Markdown("Status: polling" if BOT_TOKEN else "Status: BOT_TOKEN not set")
+        gr.Markdown(
+            "Status: polling" if BOT_TOKEN else
+            "Status: BOT_TOKEN secret is NOT set on this Space (checked "
+            "BOT_TOKEN / OLD_BOT_TOKEN / TELEGRAM_BOT_TOKEN)")
     demo.launch()
 except ImportError:  # headless local run
     for _ in iter(int, 1):
