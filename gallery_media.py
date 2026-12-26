@@ -12,11 +12,27 @@ own older helper in facebook_media.py; this one is the generic path.
 
 import json
 import logging
+import os
 import re
+import shutil
 import subprocess
 from urllib.parse import urlparse
 
 log = logging.getLogger("musics.gallery_media")
+
+
+def _gallery_dl_exe():
+    """gallery-dl binary: PATH first, then the venv scripts dir (HF Spaces
+    may not put the venv bin on PATH, where pip installs gallery-dl)."""
+    found = shutil.which("gallery-dl")
+    if found:
+        return found
+    try:
+        import sysconfig
+        candidate = os.path.join(sysconfig.get_path("scripts"), "gallery-dl")
+    except Exception:
+        return "gallery-dl"
+    return candidate if os.path.isfile(candidate) else "gallery-dl"
 
 _REDDIT_HOSTS = {"reddit.com", "www.reddit.com", "old.reddit.com", "np.reddit.com"}
 _IMGUR_HOSTS = {"imgur.com", "www.imgur.com", "m.imgur.com"}
@@ -65,7 +81,7 @@ def gallery_kind(url):
 
 def _gallery_dl_json(url, cookie_file=None, timeout=40):
     """Run gallery-dl with --dump-json; returns a list of result dicts."""
-    cmd = ["gallery-dl", "-q", "--dump-json", "--restrict-filenames", "ascii+"]
+    cmd = [_gallery_dl_exe(), "-q", "--dump-json", "--restrict-filenames", "ascii+"]
     if cookie_file:
         cmd += ["-C", cookie_file]
     cmd.append(url)

@@ -62,6 +62,7 @@ FUNCTIONS = {
     # wide platform fallbacks (Threads / Telegram / gallery-dl networks)
     '_fetch_items_parallel', '_items_from_media_urls',
     '_threads_fallback', '_telegram_fallback', '_gallery_fallback',
+    '_runtime_exe', '_js_runtimes', '_ffmpeg_exe',
 }
 module = ast.Module(body=[node for node in source.body
                           if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in FUNCTIONS],
@@ -96,6 +97,37 @@ def youtube_entry(video_id='abcdefghijk', **changes):
 
 
 class MusicTests(unittest.TestCase):
+    def test_media_download_retries_without_rejected_cookies(self):
+        # A configured jar can itself break extraction (rejected session →
+        # TikTok 403 / Instagram login-page-as-JSON). The media path must
+        # retry once cookie-less before giving up to the fallbacks.
+        e = self.env
+        attempts = []
+
+        class FlakyCookieDL:
+            def __init__(self, options):
+                attempts.append("cookiefile" in options)
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=True, ie_key=None):
+                if "cookiefile" in self.options:
+                    raise Exception("HTTP Error 403: Forbidden")
+                Path(self.options['outtmpl'].replace('%(autonumber)03d', '001')
+                     .replace('%(ext)s', 'mp4')).write_bytes(b'\x00\x00\x00\x18ftypmp42video')
+                return {'title': 'TikTok video'}
+
+        e['yt_dlp'] = SimpleNamespace(YoutubeDL=FlakyCookieDL, utils=yt_dlp.utils)
+        e['YTDLP_COOKIE_FILE'] = "# Netscape HTTP Cookie File\n.tiktok.com\tTRUE\t/\tFALSE\t0\tsessionid\tx\n"
+        result = e['_media_ytdlp_once']("https://www.tiktok.com/@a/video/123", None)
+        self.assertEqual(attempts, [True, False])  # with cookies failed, cookie-less worked
+        self.assertTrue(result["items"])
+
     def test_instagram_download_uses_photo_adapter_and_full_carousel_limit(self):
         e = self.env
         seen = {}

@@ -7,9 +7,11 @@ mutagen
 qrcode>=7.4  # /qr command (QR PNG generation; pillow already present)
 shazamio==0.9.0
 pyTelegramBotAPI==4.37.1
-yt-dlp[default,curl-cffi]>=2026.10.14
+yt-dlp[default,curl-cffi,deno]>=2026.10.14
 # PO-token provider plugin for YouTube bot checks (active only when
 # YTDLP_POT_PROVIDER_URL / YTDLP_POT_SCRIPT_HOME is configured; see README).
 bgutil-ytdlp-pot-provider>=2.0
-# Supported JS runtime for YouTube signature challenges (distro nodejs may be too old).
-nodejs-wheel>=22.20.0,<25
+# JS runtime for YouTube/VK challenge solving: the `deno` extra above ships a
+# real Deno binary into the venv (yt-dlp enables Deno by default). nodejs-wheel
+# is deliberately NOT used: its wheel is a 4 KB stub whose `node` shim lazily
+# downloads Node at first invocation — unreliable on Spaces.

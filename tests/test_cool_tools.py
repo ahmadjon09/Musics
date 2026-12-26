@@ -259,5 +259,66 @@ class CardEffectTests(unittest.TestCase):
         bot.send_message.assert_called_once()
 
 
+class TrackEffectButtonTests(unittest.TestCase):
+    """Effect buttons on the ready audio the bot sends for a picked track:
+    pressing one must re-process THAT delivered file (fxfile:t<media key>)."""
+
+    TRACK = {"id": "yt_x", "url": "https://www.youtube.com/watch?v=abc",
+             "title": "Song", "artist": "Artist", "duration": 200}
+
+    @staticmethod
+    def _datas(kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row]
+
+    def test_audio_keyboard_gains_effect_row(self):
+        with patch.object(app, "t", lambda key, **kw: key):
+            plain = app.audio_keyboard(self.TRACK)
+            with_fx = app.audio_keyboard(self.TRACK, fx_cache_id="tabc")
+        self.assertFalse(any(d and d.startswith("fx") for d in self._datas(plain)))
+        self.assertEqual(self._datas(with_fx)[-3:], ["fxs:tabc", "fxn:tabc", "fxb:tabc"])
+
+    def test_send_track_cached_file_gets_effect_buttons_and_cache(self):
+        bot = Mock()
+        cached = {}
+        fx_key = "fxfile:t" + app.media_key(self.TRACK["url"])
+        with patch.object(app, "bot", bot), \
+                patch.object(app, "t", lambda key, **kw: key), \
+                patch.object(app, "cache_get",
+                             side_effect=lambda k, ttl=None: "CACHED_ID" if k.startswith("tgfile2:") else cached.get(k)), \
+                patch.object(app, "cache_set",
+                             side_effect=lambda k, v, ttl=None: cached.__setitem__(k, v)):
+            self.assertEqual(app.send_track(5, dict(self.TRACK)), "ok")
+        self.assertIn("fxs:t" + app.media_key(self.TRACK["url"]),
+                      self._datas(bot.send_audio.call_args.kwargs["reply_markup"]))
+        self.assertEqual(cached[fx_key], "CACHED_ID")
+
+    def test_send_track_fresh_upload_edits_markup_with_effect_buttons(self):
+        import contextlib
+        bot = Mock()
+        cached = {}
+        fx_key = "fxfile:t" + app.media_key(self.TRACK["url"])
+        msg = SimpleNamespace(message_id=77, audio=SimpleNamespace(file_id="FRESH_ID"))
+        with patch.object(app, "bot", bot), \
+                patch.object(app, "t", lambda key, **kw: key), \
+                patch.object(app, "cache_get", side_effect=lambda k, ttl=None: cached.get(k)), \
+                patch.object(app, "cache_set",
+                             side_effect=lambda k, v, ttl=None: cached.__setitem__(k, v)), \
+                patch.object(app, "loading_message", return_value=None), \
+                patch.object(app, "chat_action", lambda *a, **k: contextlib.nullcontext()), \
+                patch.object(app, "upload_track", return_value=msg) as upload_mock:
+            self.assertEqual(app.send_track(5, dict(self.TRACK)), "ok")
+        # The upload itself carries the plain keyboard (file_id unknown yet)…
+        self.assertFalse(any(d and d.startswith("fx")
+                             for d in self._datas(upload_mock.call_args.kwargs["reply_markup"])))
+        # …then the sent message's keyboard is edited to add the effect buttons
+        # for the file that was actually delivered.
+        bot.edit_message_reply_markup.assert_called_once()
+        edit = bot.edit_message_reply_markup.call_args
+        self.assertEqual(edit.args, (5, 77))
+        self.assertIn("fxs:t" + app.media_key(self.TRACK["url"]),
+                      self._datas(edit.kwargs["reply_markup"]))
+        self.assertEqual(cached[fx_key], "FRESH_ID")
+
+
 if __name__ == "__main__":
     unittest.main()

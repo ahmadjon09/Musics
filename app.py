@@ -461,6 +461,60 @@ def _apply_pot_options(url, options):
     return {**options, "extractor_args": merged}
 
 
+def _runtime_exe(name):
+    """Absolute path of an external executable (deno/node/ffmpeg), or None.
+
+    shutil.which covers PATH; the venv scripts dir covers hosts (HF Spaces)
+    where the venv bin directory is not on PATH — pip-installed runtimes
+    (the `deno` PyPI package, ffmpeg) land there, and yt-dlp only finds them
+    via PATH otherwise.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    try:
+        import sysconfig
+        candidate = os.path.join(sysconfig.get_path("scripts"), name)
+    except Exception:
+        return None
+    return candidate if os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+
+
+def _js_runtimes():
+    """yt-dlp JS runtimes for challenge solving (YouTube, VK, ...).
+
+    Deno (the pip `deno` package — enabled by yt-dlp by default) is the
+    reliable runtime; node is the backup when a real binary exists. Only
+    runtimes whose binary actually exists are passed: a missing node must
+    never disable challenge solving altogether (the old hardcoded
+    {"node": {}} silently broke every JS-challenged platform whenever the
+    nodejs-wheel shim could not provide node).
+    """
+    runtimes = {}
+    for name in ("deno", "node"):
+        path = _runtime_exe(name)
+        if path:
+            runtimes[name] = {"path": path}
+    return runtimes
+
+
+def _ffmpeg_exe():
+    """ffmpeg binary for yt-dlp merges/postprocessing, or None (PATH lookup)."""
+    return _runtime_exe("ffmpeg")
+
+
+try:
+    # One-line engine inventory at startup: a platform outage is usually a
+    # missing runtime/ffmpeg/cobalt on the host, and this lands in Space logs.
+    log.info("media engines: yt-dlp %s | deno=%s node=%s ffmpeg=%s gallery-dl=%s | cobalt=%s",
+             getattr(yt_dlp.version, "__version__", "?"),
+             _runtime_exe("deno") or "MISSING", _runtime_exe("node") or "MISSING",
+             _runtime_exe("ffmpeg") or "MISSING", _runtime_exe("gallery-dl") or "MISSING",
+             "configured" if COBALT_API_URL else "NOT configured (yt-dlp only)")
+except Exception:
+    pass
+
+
 @contextmanager
 def ytdlp_options_for_url(url, options, guest=False):
     options = _apply_pot_options(url, options)
@@ -926,7 +980,7 @@ def youtube_track_from_entry(entry):
 
 def _youtube_options():
     return {"quiet": True, "no_warnings": True, "skip_download": True,
-            "socket_timeout": 8, "retries": 1, "extractor_retries": 1, "js_runtimes": {"node": {}}}
+            "socket_timeout": 8, "retries": 1, "extractor_retries": 1, "js_runtimes": _js_runtimes()}
 
 
 def _search_youtube(query, limit):
@@ -1310,7 +1364,8 @@ def _download_audio_ytdlp_once(url, source, original_only, guest, proxy):
             "format": audio_format,
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "max_filesize": MAX_UPLOAD_BYTES,
             "socket_timeout": 30, "retries": 3, "fragment_retries": 10,
-            "js_runtimes": {"node": {}},
+            "js_runtimes": _js_runtimes(),
+            "ffmpeg_location": _ffmpeg_exe() or "ffmpeg",
             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <=? {MAX_TRACK_SECONDS}"),
         }
         if source == "youtube":
@@ -1845,6 +1900,16 @@ def _ytdlp_error(e):
         return MediaError("err_private")
     if "Sign in" in text or "login" in text.lower():
         return MediaError("err_login")
+    lowered = text.lower()
+    if "[facebook]" in lowered and "parse" in lowered:
+        # yt-dlp's Facebook extractor dies on the anonymous login wall with a
+        # generic "Cannot parse data" instead of naming the login requirement
+        # (yt-dlp#18016) — tell the user what is actually needed.
+        return MediaError("err_login")
+    if "[instagram" in lowered and ("parse" in lowered or "json" in lowered):
+        # Rejected-cookie sessions make Instagram serve the login page as
+        # JSON-parse bait; after the cookie-less retry this means login-gated.
+        return MediaError("err_login")
     return None
 
 
@@ -2032,8 +2097,9 @@ def _source_video_item(video_url, name):
                 "outtmpl": os.path.join(d, "video.%(ext)s"),
                 "format": ("bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/"
                            "bv*[height<=720]+ba/b"),
-                "merge_output_format": "mp4", "max_filesize": MAX_UPLOAD_BYTES,
-                "socket_timeout": 15, "retries": 1, "js_runtimes": {"node": {}},
+                "merge_output_format": "mp4", "ffmpeg_location": _ffmpeg_exe() or "ffmpeg",
+                "max_filesize": MAX_UPLOAD_BYTES,
+                "socket_timeout": 15, "retries": 1, "js_runtimes": _js_runtimes(),
                 "concurrent_fragment_downloads": 8,
             }
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -2111,13 +2177,26 @@ def _facebook_video_fallback(url, opts=None):
 
 
 def _instagram_story_fallback(url, opts=None):
-    """Instagram story: anonymous page-JSON fallback (rare public stories)."""
+    """Instagram story: page-JSON fallback (public stories whose page HTML
+    preloads the media item). The item kind comes from the downloaded bytes
+    so photo stories go out as photos, not mislabeled videos."""
     if not is_instagram_story(url):
         return None
     media_url = story_media_url(url)
     if not media_url:
         return None
-    return _source_video_item(media_url, "instagram-story")
+    if ".m3u8" in media_url.lower():
+        return _source_video_item(media_url, "instagram-story")
+    blob, ctype = fetch_limited(media_url)
+    kind = sniff_kind(blob) or media_kind(media_url, ctype)
+    if kind == "document":
+        return None
+    ext = _ext(media_url)
+    if kind == "animation" and blob[:6] in (b"GIF87a", b"GIF89a"):
+        ext = "gif"
+    elif ext not in PHOTO_EXT | VIDEO_EXT | AUDIO_EXT:
+        ext = {"photo": "jpg", "video": "mp4", "animation": "mp4", "audio": "mp3"}.get(kind, "bin")
+    return {"items": [media_item(kind, blob, f"instagram-story.{ext}")], "title": None}
 
 
 def _items_from_media_urls(urls, label):
@@ -2225,12 +2304,13 @@ def _media_ytdlp_once(url, proxy):
             "format": ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/b[height<=720][ext=mp4]/"
                        "bv*[height<=720]+ba/b[height<=720]/b"),
             "merge_output_format": "mp4",
+            "ffmpeg_location": _ffmpeg_exe() or "ffmpeg",
             "max_filesize": MAX_UPLOAD_BYTES,
             "playlistend": MAX_CAROUSEL_ITEMS,
             "match_filter": yt_dlp.utils.match_filter_func("!is_live & duration <=? 3600"),
             "socket_timeout": 20,
             "retries": 2,
-            "js_runtimes": {"node": {}},
+            "js_runtimes": _js_runtimes(),
             # 8 parallel fragments: DASH/HLS posts arrive several times
             # faster than the old single-file-per-fragment pace.
             "concurrent_fragment_downloads": 8,
@@ -2257,20 +2337,36 @@ def _media_ytdlp_once(url, proxy):
             # handled via the gallery-dl fallback below.
             opts["format"] = "bv*[height<=720][ext=mp4]/b[height<=720][ext=mp4]/b"
         info, primary_error = {}, None
+
+        def _attempt(o):
+            with yt_dlp.YoutubeDL(o) as ydl:
+                if is_instagram_post(url):
+                    ydl.add_info_extractor(InstagramMediaIE(ydl))
+                    return ydl.extract_info(url, download=True, ie_key=InstagramMediaIE.ie_key()) or {}
+                return ydl.extract_info(url, download=True) or {}
+
         with ytdlp_options_for_url(url, opts) as cookie_opts:
             try:
-                with yt_dlp.YoutubeDL(cookie_opts) as ydl:
-                    if is_instagram_post(url):
-                        ydl.add_info_extractor(InstagramMediaIE(ydl))
-                        info = ydl.extract_info(url, download=True, ie_key=InstagramMediaIE.ie_key()) or {}
-                    else:
-                        info = ydl.extract_info(url, download=True) or {}
+                info = _attempt(cookie_opts)
             except Exception as e:
                 # Keep going: source-specific fallbacks below often succeed
                 # where the generic extractor fails (fake 404s, photo posts…).
                 primary_error = e
                 log.info("yt-dlp failed for %s (%s); trying source fallbacks",
                          url, type(e).__name__)
+                # A configured cookie jar can itself break extraction when the
+                # platform rejects the session: Instagram serves the login page
+                # with HTTP 200 ("Failed to parse JSON") and TikTok 403s when
+                # the cookie's browser User-Agent differs from yt-dlp's.
+                # Public content usually works signed-out — retry once without
+                # cookies before the source fallbacks.
+                if "cookiefile" in cookie_opts and not is_soundcloud_url(url):
+                    try:
+                        info = _attempt({k: v for k, v in cookie_opts.items()
+                                         if k != "cookiefile"})
+                        primary_error = None
+                    except Exception:
+                        pass
             files = sorted(f for f in glob.glob(os.path.join(d, "*"))
                            if not f.endswith((".part", ".ytdl", ".json", ".temp"))
                            and not re.search(r"\.f[\w-]+\.[^.]+$", f))
@@ -2474,7 +2570,7 @@ def to_mp3(data):
         src, dst = os.path.join(d, "input"), os.path.join(d, "audio.mp3")
         with open(src, "wb") as f:
             f.write(data)
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, "-vn", "-ac", "2",
+        subprocess.run([_ffmpeg_exe() or "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, "-vn", "-ac", "2",
                         "-c:a", "libmp3lame", "-b:a", "192k", dst], check=True, capture_output=True)
         with open(dst, "rb") as f:
             return f.read()
@@ -2519,7 +2615,8 @@ def _media_audio_ytdlp_once(url, proxy):
             "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
             "outtmpl": os.path.join(d, "audio.%(ext)s"), "format": "bestaudio/best",
             "max_filesize": MAX_UPLOAD_BYTES, "socket_timeout": 20,
-            "js_runtimes": {"node": {}},
+            "js_runtimes": _js_runtimes(),
+            "ffmpeg_location": _ffmpeg_exe() or "ffmpeg",
         }
         if proxy is not None:
             opts["proxy"] = proxy
@@ -2553,7 +2650,7 @@ def _media_audio_ytdlp_once(url, proxy):
 def decode_audio(path):
     """Decode any audio/video file to mono 16 kHz float32 samples with ffmpeg."""
     cmd = [
-        "ffmpeg", "-nostdin", "-v", "error", "-i", path, "-t", str(MAX_INPUT_SECONDS),
+        _ffmpeg_exe() or "ffmpeg", "-nostdin", "-v", "error", "-i", path, "-t", str(MAX_INPUT_SECONDS),
         "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
     ]
     out = subprocess.run(cmd, capture_output=True, check=True).stdout
@@ -3058,8 +3155,9 @@ class SwitchInlineButton(types.InlineKeyboardButton):
         return data
 
 
-def audio_keyboard(track, inline=False):
-    """Buttons under every audio: Lyrics · Similar · Share."""
+def audio_keyboard(track, inline=False, fx_cache_id=None):
+    """Buttons under every audio: Lyrics · Similar · Share (+ effect buttons
+    Slow/Nightcore/Bass on the delivered file when `fx_cache_id` is given)."""
     kb = types.InlineKeyboardMarkup()
     tid = track.get("id")
     share = SwitchInlineButton(t("btn_share"), f"{track['artist']} {track['title']}"[:200])
@@ -3075,6 +3173,8 @@ def audio_keyboard(track, inline=False):
             row.append(types.InlineKeyboardButton(t("btn_similar"), callback_data=f"sim:{tid}"))
         kb.row(*row)
     kb.row(share)
+    if fx_cache_id and not inline:
+        kb.row(*_fx_row(fx_cache_id))
     return kb
 
 
@@ -3313,10 +3413,18 @@ def upload_track(track, chat_id, reply_markup=None, disable_notification=False, 
 
 
 def send_track(chat_id, track, user_id=None):
-    """Send the track. Returns "ok", "protected" or "error"."""
-    kb = audio_keyboard(track)
+    """Send the track. Returns "ok", "protected" or "error".
+
+    The delivered audio carries Slow/Nightcore/Bass buttons too: pressing one
+    re-processes the very file the bot sent (its file_id cached under
+    fxfile:t<media key>), exactly like the recognition-card buttons process
+    the user's own upload.
+    """
+    fx_id = "t" + media_key(track["url"])
+    kb = audio_keyboard(track, fx_cache_id=fx_id)
     cached_id = cache_get("tgfile2:" + track["url"], ttl=None)
     if cached_id:
+        cache_set("fxfile:" + fx_id, cached_id)
         try:
             bot.send_audio(chat_id, cached_id, caption=audio_caption(track), reply_markup=kb,
                            timeout=UPLOAD_TIMEOUT)
@@ -3324,12 +3432,23 @@ def send_track(chat_id, track, user_id=None):
         except Exception:
             log.info("cached file_id expired, downloading again")
             store.delete("tgfile2:" + track["url"])  # drop the stale id; the re-upload stores a fresh one
+            store.delete("fxfile:" + fx_id)
 
     started = time.monotonic()
     loading = loading_message(chat_id, "⌛")
     try:
         with chat_action(chat_id, "upload_document"):
-            upload_track(track, chat_id, reply_markup=kb, loading=loading)
+            msg = upload_track(track, chat_id, reply_markup=audio_keyboard(track), loading=loading)
+        # Fresh upload: the file_id exists only now. Cache it for the effect
+        # buttons and attach them by editing the sent message's keyboard.
+        file_id = getattr(getattr(msg, "audio", None), "file_id", None) \
+            or cache_get("tgfile2:" + track["url"], ttl=None)
+        if file_id and msg is not None:
+            cache_set("fxfile:" + fx_id, file_id)
+            try:
+                bot.edit_message_reply_markup(chat_id, msg.message_id, reply_markup=kb)
+            except Exception as e:
+                log.info("track effect buttons edit failed (%s)", type(e).__name__)
         log.info("sent %s in %.1fs", track["url"], time.monotonic() - started)
         return "ok"
     except ProtectedTrackError as e:
@@ -3980,19 +4099,26 @@ def run_audio_effect(message, effect):
                        timeout=UPLOAD_TIMEOUT)
 
 
+def _fx_row(cache_id):
+    """Slow/Nightcore/Bass buttons applying an effect to the cached file."""
+    return [types.InlineKeyboardButton(t("btn_fx_slow"), callback_data=f"fxs:{cache_id}"),
+            types.InlineKeyboardButton(t("btn_fx_nightcore"), callback_data=f"fxn:{cache_id}"),
+            types.InlineKeyboardButton(t("btn_fx_bass"), callback_data=f"fxb:{cache_id}")]
+
+
 def effects_keyboard(cache_id):
     """Effect buttons under the recognition card (user-sent audio/video)."""
     kb = types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton(t("btn_fx_slow"), callback_data=f"fxs:{cache_id}"),
-           types.InlineKeyboardButton(t("btn_fx_nightcore"), callback_data=f"fxn:{cache_id}"),
-           types.InlineKeyboardButton(t("btn_fx_bass"), callback_data=f"fxb:{cache_id}"))
+    kb.row(*_fx_row(cache_id))
     return kb
 
 
 def run_card_effect(chat_id, reply_to, effect, cache_id):
-    """Effect button on the recognition card: process the ORIGINAL file the
-    user sent (its file_id was cached in handle_identify) and reply with
-    the effected MP3 right under the card — no re-sending, no typing."""
+    """Effect button (recognition card or delivered track): process the
+    cached file — the user's original upload (fxfile:<unique_id> from
+    handle_identify) or the ready audio the bot sent for this track
+    (fxfile:t<media key> from send_track) — and reply with the effected
+    MP3 right under that message — no re-sending, no typing."""
     file_id = cache_get("fxfile:" + cache_id, ttl=None)
     if not file_id:
         bot.send_message(chat_id, t("fx_gone"), reply_parameters=reply_params(reply_to))
