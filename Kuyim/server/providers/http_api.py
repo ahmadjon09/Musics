@@ -5,7 +5,7 @@
     POST /api/v1/tracks/register {track}                       Bearer
     POST /api/v1/stream          {sid|track, max_bytes}        Bearer -> audio bytes
     GET  /api/v1/s/{sid}?exp=&sig=                              HMAC-signed URL
-    POST /api/v1/recognize       multipart file | {telegram_file_id}  Bearer
+    POST /api/v1/recognize       multipart file=@…                 Bearer
     POST /api/v1/lyrics          {artist, title, query}        Bearer
     POST /api/v1/related         {track}                       Bearer
     POST /api/v1/extract-audio   {url, max_bytes}              Bearer -> audio bytes
@@ -33,7 +33,6 @@ import secrets
 import time
 from urllib.parse import quote
 
-import requests
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -291,39 +290,23 @@ def make_app(services=None):
             return _error(404, "unknown_track", "track registration expired")
         return await _stream_track(full, config.BOT_MAX_BYTES)
 
-    async def _telegram_file_bytes(file_id):
-        base = config.TELEGRAM_API_URL
-        if not base or not config.BOT_TOKEN:
-            return None
-        meta = requests.get(f"{base}/bot{config.BOT_TOKEN}/getFile",
-                            params={"file_id": file_id}, timeout=20)
-        meta.raise_for_status()
-        file_path = meta.json()["result"]["file_path"]
-        r = requests.get(f"{base}/file/bot{config.BOT_TOKEN}/{file_path}", timeout=60)
-        r.raise_for_status()
-        return r.content
-
     async def recognize(request):
         denied = _check_auth(request)
         if denied:
             return denied
+        # Multipart bytes only. The bot runs on Telegram Serverless and
+        # downloads user media platform-side (api.getFileContent), then
+        # uploads the bytes here — no bot token ever lives on this server.
         data = None
-        content_type = request.headers.get("content-type", "")
         try:
-            if "multipart/form-data" in content_type:
-                form = await request.form()
-                upload = form.get("file")
-                if upload is not None:
-                    data = await upload.read()
-            else:
-                payload = await request.json()
-                file_id = payload.get("telegram_file_id")
-                if file_id:
-                    data = _telegram_file_bytes(file_id)
+            form = await request.form()
+            upload = form.get("file")
+            if upload is not None:
+                data = await upload.read()
             limit = 15
         except Exception as e:
             log.warning("recognize input failed (%s)", type(e).__name__)
-            return _error(400, "bad_request", "send multipart file=@… or {telegram_file_id}")
+            return _error(400, "bad_request", "send multipart file=@…")
         if not data:
             return _error(400, "bad_request", "no file bytes received")
         try:

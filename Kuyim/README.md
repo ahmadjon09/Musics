@@ -156,7 +156,7 @@ wiki, bgutil README) in December 2026:
    | `POT_PROVIDER_URL` | optional | bgutil base URL (default loopback 4416). |
    | `BGUTIL_SERVER_CMD` | optional | Command to spawn a local bgutil server. |
    | `WARP_ENABLED=1` | optional | Opt-in Cloudflare WARP egress (accepts its terms). |
-   | `TELEGRAM_API_URL` + `BOT_TOKEN` | optional | Only for the `telegram_file_id` recognition fallback (bot normally streams bytes itself). |
+   | — | — | **No bot token on this Space.** The new bot runs only on tgcloud and uploads media bytes itself; the single bot token in the system is the OLD bot's, held only by the redirect Space (§4.1). |
    Non-secret tuning: `YT_PLAYER_CLIENTS`, `YOUTUBE_MUSIC_SEARCH=0`,
    `SEARCH_WAIT_SECONDS`, `YTDLP_REMOTE_COMPONENTS=ejs:github`,
    `KUYIM_CORE_BIN`.
@@ -177,7 +177,7 @@ API (all Bearer except health; errors are `{error, message}`):
 | `POST /api/v1/tracks/by-id` | `{source, id}` | `{track}` (deep links) |
 | `POST /api/v1/stream` | `{sid\|track, max_bytes}` | audio bytes + `X-Kuyim-*` headers |
 | `GET /api/v1/s/{sid}?exp=&sig=` | — | audio bytes (HMAC-signed; Telegram inline fetch) |
-| `POST /api/v1/recognize` | multipart `file=@…` or `{telegram_file_id}` | `{recognized, query, tracks}` |
+| `POST /api/v1/recognize` | multipart `file=@…` | `{recognized, query, tracks}` |
 | `POST /api/v1/lyrics` | `{artist, title, query}` | `{found:[text,artist,title]\|null}` |
 | `POST /api/v1/related` | `{track, limit}` | `{tracks}` |
 | `POST /api/v1/extract-audio` | `{url, max_bytes}` | audio bytes from any yt-dlp URL |

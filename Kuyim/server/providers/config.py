@@ -14,9 +14,10 @@ Secrets (HF Space secrets / local env). Never hardcode values:
                             is installed and a provider answers there).
   BGUTIL_SERVER_CMD         optional full command to spawn a local bgutil
                             provider server (see app.py).
-  TELEGRAM_API_URL          optional Bot API proxy base (HF blocks
-                            api.telegram.org); enables file_id recognition.
-  BOT_TOKEN                 bot token, only for the file_id fallback above.
+  (No bot token lives on this server. The new bot runs entirely on
+  Telegram Serverless; media bytes arrive via tgcloud fetch. The only
+  bot token in the whole system is the OLD bot's, on the redirect
+  Space — see Kuyim/redirect-bot.)
   WARP_ENABLED=1            start the opt-in Cloudflare WARP egress.
 
 Tuning (non-secret):
@@ -69,8 +70,6 @@ MAX_UPLOAD_BYTES = 49 * 1024 * 1024
 KUYIM_API_TOKEN = _get("KUYIM_API_TOKEN")
 YTDLP_COOKIE_FILE = _get("YTDLP_COOKIE_FILE")
 SOUNDCLOUD_COOKIE = _get("SOUNDCLOUD_COOKIE")
-TELEGRAM_API_URL = _get("TELEGRAM_API_URL").rstrip("/")
-BOT_TOKEN = _get("BOT_TOKEN")
 POT_PROVIDER_URL = _get("POT_PROVIDER_URL", "http://127.0.0.1:4416").rstrip("/")
 BGUTIL_SERVER_CMD = _get("BGUTIL_SERVER_CMD")
 YOUTUBE_MUSIC_SEARCH = _get_bool("YOUTUBE_MUSIC_SEARCH", True)
