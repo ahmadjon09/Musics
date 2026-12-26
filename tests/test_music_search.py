@@ -27,6 +27,9 @@ from media_probe import probe_bytes as _probe_media_bytes, sniff_kind
 from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
 from instagram_music import music_in_post, best_track_in_post
 from pinterest_media import is_pinterest_url
+from gallery_media import gallery_kind
+from threads_media import is_threads_url
+from telegram_media import is_telegram_post_url
 from ranking import rank_results, relevance_score, pin_exact_match
 
 import requests
@@ -56,6 +59,9 @@ FUNCTIONS = {
     '_source_kind', '_run_source', '_source_video_item', '_media_fallbacks',
     '_pinterest_video_fallback', '_x_video_fallback', '_facebook_video_fallback',
     '_instagram_story_fallback', '_SourceTimeout', '_is_timeout_error',
+    # wide platform fallbacks (Threads / Telegram / gallery-dl networks)
+    '_fetch_items_parallel', '_items_from_media_urls',
+    '_threads_fallback', '_telegram_fallback', '_gallery_fallback',
 }
 module = ast.Module(body=[node for node in source.body
                           if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in FUNCTIONS],
@@ -301,6 +307,12 @@ class MusicTests(unittest.TestCase):
             'story_media_url': Mock(return_value=None),
             'is_facebook_post': is_facebook_post, 'is_facebook_url': is_facebook_url,
             'is_facebook_video': is_facebook_video,
+            'is_threads_url': is_threads_url, 'threads_media_urls': Mock(return_value=[]),
+            'is_telegram_post_url': is_telegram_post_url,
+            'telegram_media_urls': Mock(return_value=[]),
+            'gallery_kind': gallery_kind,
+            'download_gallery_refs': Mock(side_effect=Exception('gallery-dl unavailable')),
+            'GALLERY_DL_COOKIE_FILE': '',
             'download_facebook_photos': Mock(side_effect=GalleryDlError('not available')),
             'GalleryDlError': GalleryDlError,
             'music_in_post': music_in_post, 'best_track_in_post': Mock(return_value=None),

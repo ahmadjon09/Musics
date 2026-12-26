@@ -11,7 +11,10 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import facebook_media
+import gallery_media
 import pinterest_media
+import telegram_media
+import threads_media
 import x_media
 from instagram_media import is_instagram_post, is_instagram_story, story_media_url
 
@@ -206,6 +209,9 @@ class RunSourceTimeoutTests(unittest.TestCase):
             "is_facebook_url": facebook_media.is_facebook_url,
             "is_instagram_post": is_instagram_post,
             "is_instagram_story": is_instagram_story,
+            "is_threads_url": threads_media.is_threads_url,
+            "is_telegram_post_url": telegram_media.is_telegram_post_url,
+            "gallery_kind": gallery_media.gallery_kind,
         }
         exec(compile(_RUN_SOURCE_MODULE, "app.py", "exec"), env)
         self.addCleanup(env["MEDIA_POOL"].shutdown, wait=False)
@@ -270,6 +276,9 @@ class SourceFallbackWiringTests(unittest.TestCase):
         "is_facebook_video": facebook_media.is_facebook_video,
         "is_instagram_post": is_instagram_post,
         "is_instagram_story": is_instagram_story,
+        "is_threads_url": threads_media.is_threads_url,
+        "is_telegram_post_url": telegram_media.is_telegram_post_url,
+        "gallery_kind": gallery_media.gallery_kind,
         # fallback wrappers are resolved only when a list is built for that host
         "_pinterest_video_fallback": _named("_pinterest_video_fallback"),
         "_pinterest_photo": _named("_pinterest_photo"),
@@ -278,6 +287,9 @@ class SourceFallbackWiringTests(unittest.TestCase):
         "_facebook_photo_fallback": _named("_facebook_photo_fallback"),
         "_facebook_video_fallback": _named("_facebook_video_fallback"),
         "_instagram_story_fallback": _named("_instagram_story_fallback"),
+        "_threads_fallback": _named("_threads_fallback"),
+        "_telegram_fallback": _named("_telegram_fallback"),
+        "_gallery_fallback": _named("_gallery_fallback"),
     }
     exec(compile(module, "app.py", "exec"), env)
 
@@ -303,6 +315,18 @@ class SourceFallbackWiringTests(unittest.TestCase):
         self.assertEqual(self._names("https://instagram.com/stories/u/1/"),
                          ["_instagram_story_fallback"])
         self.assertEqual(self._names("https://example.com/video"), [])
+
+    def test_threads_telegram_gallery_routes(self):
+        self.assertEqual(self._names("https://www.threads.net/@user/post/abc"),
+                         ["_threads_fallback"])
+        self.assertEqual(self._names("https://t.me/durov/123"),
+                         ["_telegram_fallback"])
+        self.assertEqual(self._names("https://bsky.app/profile/a.bsky.social/post/3lxyz"),
+                         ["_gallery_fallback"])
+        self.assertEqual(self._names("https://www.reddit.com/r/pics/comments/abc/title/"),
+                         ["_gallery_fallback"])
+        self.assertEqual(self._names("https://mastodon.social/@user/112233"),
+                         ["_gallery_fallback"])
 
     def test_source_kind(self):
         self.assertEqual(self.env["_source_kind"]("https://pin.it/x"), "pinterest")
