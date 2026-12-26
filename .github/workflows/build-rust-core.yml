@@ -21,6 +21,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: Kuyim/server/rust_core
@@ -38,11 +40,27 @@ jobs:
       - name: Annotate Rust errors
         if: failure()
         run: |
-          # Surface the tail of the cargo log as annotations (visible via
-          # the check-runs API without downloading the raw job log).
-          tail -50 /tmp/cargo-test.log 2>/dev/null | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error::cargo:${line}"
+          # Surface rustc error headers as annotations.
+          grep -E "^error" /tmp/cargo-test.log 2>/dev/null | head -10 | while IFS= read -r line; do
+            echo "::error::${line}"
           done
+      # TEMP diagnostic: publish the cargo log to the ci-diagnostics
+      # branch so it can be read without the (blob-hosted) job logs.
+      # Remove once the Rust build is green.
+      - name: Publish cargo log to ci-diagnostics branch
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -C "$GITHUB_WORKSPACE" config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C "$GITHUB_WORKSPACE" config user.name "github-actions[bot]"
+          git -C "$GITHUB_WORKSPACE" fetch origin ci-diagnostics 2>/dev/null || true
+          git -C "$GITHUB_WORKSPACE" checkout ci-diagnostics 2>/dev/null || git -C "$GITHUB_WORKSPACE" checkout --orphan ci-diagnostics
+          mkdir -p rust
+          cp /tmp/cargo-test.log "rust/cargo-test-${{ github.run_id }}.txt" || true
+          git -C "$GITHUB_WORKSPACE" add "rust/cargo-test-${{ github.run_id }}.txt"
+          git -C "$GITHUB_WORKSPACE" commit -q -m "cargo log run ${{ github.run_id }}" || true
+          git -C "$GITHUB_WORKSPACE" push origin ci-diagnostics
       - name: Build static release binary
         run: cargo build --release --target x86_64-unknown-linux-musl
       - name: Smoke test
