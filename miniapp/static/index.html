@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#0c0f16" />
+<title>Musics</title>
+<link rel="stylesheet" href="static/styles.css" />
+</head>
+<body>
+<div id="app">
+  <!-- top bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">♫</span>
+      <span class="brand-name">Musics</span>
+    </div>
+    <div class="top-right">
+      <span id="userchip" class="userchip" title="signed in user"></span>
+    </div>
+  </header>
+
+  <!-- tab bar -->
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="search">Search</button>
+    <button class="tab" data-tab="library">Library</button>
+    <button class="tab" data-tab="admin" id="tab-admin" hidden>Dashboard</button>
+  </nav>
+
+  <!-- main content -->
+  <main id="content">
+    <section id="view-search" class="view active">
+      <div class="searchbox">
+        <span class="searchbox-icon">⌕</span>
+        <input id="searchinput" type="search" placeholder="Artist or song…" autocomplete="off" enterkeyhint="search" />
+        <button id="searchbtn" class="searchbtn">Go</button>
+      </div>
+      <div id="search-status" class="statusline"></div>
+      <div id="results" class="tracklist"></div>
+    </section>
+
+    <section id="view-library" class="view">
+      <div id="library-status" class="statusline"></div>
+      <div id="library" class="tracklist"></div>
+    </section>
+
+    <section id="view-admin" class="view">
+      <div id="admin-status" class="admin-status"></div>
+      <div class="admin-panel">
+        <div class="admin-card">
+          <div class="admin-card-title">Maintenance</div>
+          <p class="admin-note">Pause bot commands; the bot replies with a maintenance message.</p>
+          <div class="admin-row">
+            <button id="maintenance-toggle" class="btn danger">Enable maintenance</button>
+          </div>
+        </div>
+        <div class="admin-card">
+          <div class="admin-card-title">Broadcast</div>
+          <textarea id="broadcast-text" rows="3" placeholder="Message everyone will receive…" maxlength="1800"></textarea>
+          <p class="admin-note" id="broadcast-note"></p>
+          <div class="admin-row">
+            <button id="broadcast-send" class="btn">Send to users</button>
+          </div>
+        </div>
+        <div class="admin-card">
+          <div class="admin-card-title">Cache</div>
+          <div class="admin-row">
+            <button id="cache-search-clear" class="btn">Clear search cache</button>
+            <button id="cache-all-clear" class="btn danger">Clear everything</button>
+          </div>
+        </div>
+      </div>
+      <div class="admin-card">
+        <div class="admin-card-title">Recent logs</div>
+        <pre id="loglist" class="loglist"></pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- player bar -->
+  <footer id="player" class="player" aria-label="audio player">
+    <div class="progress" id="progress" title="seek">
+      <div class="progress-fill" id="progressfill"></div>
+      <div class="progress-thumb" id="progressthumb"></div>
+    </div>
+    <div class="player-main">
+      <img id="track-art" class="player-art" src="" alt="" />
+      <div class="player-meta">
+        <div id="track-title" class="player-title">Nothing playing</div>
+        <div id="track-artist" class="player-artist">Search for a track to start</div>
+      </div>
+      <div class="player-controls">
+        <button class="pc prev" id="btn-prev" aria-label="previous" title="Previous">⏮</button>
+        <button class="pc play" id="btn-play" aria-label="play" title="Play">▶</button>
+        <button class="pc next" id="btn-next" aria-label="next" title="Next">⏭</button>
+      </div>
+    </div>
+    <div class="player-time">
+      <span id="time-current">0:00</span>
+      <span class="time-sep">/</span>
+      <span id="time-duration">0:00</span>
+    </div>
+  </footer>
+</div>
+
+<audio id="audio" preload="metadata"></audio>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>
