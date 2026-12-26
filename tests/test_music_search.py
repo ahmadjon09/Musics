@@ -22,7 +22,8 @@ from unittest.mock import Mock
 from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
 from instagram_media import InstagramMediaIE, is_instagram_post, is_instagram_story
-from x_media import is_x_url, x_format, x_format_sort, x_photo_urls
+from x_media import is_x_url, x_format, x_format_sort, x_media_variants, x_photo_urls
+from media_probe import probe_bytes as _probe_media_bytes, sniff_kind
 from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
 from instagram_music import music_in_post, best_track_in_post
 from pinterest_media import is_pinterest_url
@@ -36,7 +37,8 @@ from telebot import types
 source = ast.parse(Path('app.py').read_text())
 FUNCTIONS = {
     'soundcloud_ytdlp_options', 'is_soundcloud_url', 'is_youtube_url', 'youtube_proxy',
-    'youtube_egress_scope', '_with_youtube_proxy', 'ytdlp_options_for_url', 'sc_get',
+    'youtube_egress_scope', '_with_youtube_proxy', 'ytdlp_options_for_url',
+    '_pot_extractor_args', '_apply_pot_options', 'sc_get',
     'format_duration', 'strip_emojis', 'split_artist_title', '_is_usable', '_is_opus', 'pick_transcoding',
     'track_from_api', 'ProtectedTrackError', 'soundcloud_cookie_scope', 'youtube_cookie_scope',
     'unavailable_key', 'mark_protected', 'is_downloadable', '_tracks_from_collection',
@@ -320,6 +322,9 @@ class MusicTests(unittest.TestCase):
                 recent_logs=Mock(return_value=[]),
             ),
             'MAX_CAROUSEL_ITEMS': 30, 're': re, 'os': os, 'shutil': shutil, 'tempfile': tempfile, 'glob': glob,
+            '_probe_media_bytes': _probe_media_bytes, 'sniff_kind': sniff_kind,
+            'x_media_variants': x_media_variants, 'x_video_urls': Mock(return_value=[]),
+            'YTDLP_POT_PROVIDER_URL': '', 'YTDLP_POT_SCRIPT_HOME': '',
             'subprocess': subprocess, '_probe_duration': lambda path: None,
             'functools': functools, 'html': html, 'types': types, 'requests': requests,
             'hashlib': hashlib, 'parse_qsl': parse_qsl, 'quote_plus': quote_plus, 'urlparse': urlparse,
@@ -1134,7 +1139,7 @@ class MusicTests(unittest.TestCase):
         # Link audio uses the legacy downloader; video retains parallel fragments.
         self.assertNotIn('concurrent_fragment_downloads', seen[0])
         self.assertNotIn('http_chunk_size', seen[0])
-        self.assertEqual(seen[1]['concurrent_fragment_downloads'], 4)
+        self.assertEqual(seen[1]['concurrent_fragment_downloads'], 8)
         self.assertEqual(seen[1]['http_chunk_size'], 4 * 1024 * 1024)
         e['download_audio_ytdlp']('https://soundcloud.com/a/b')
         self.assertNotIn('proxy', seen[-1])

@@ -1,4 +1,4 @@
-"""Tests for the new Bot UX: edit-in-place loading messages, parallel recognition, Mini App button."""
+"""Tests for the new Bot UX: edit-in-place loading messages, parallel recognition, single-message delivery."""
 import importlib
 import sys
 import unittest
@@ -76,46 +76,27 @@ class LoadingMessageTests(unittest.TestCase):
             self.assertEqual(self.bot.delete_message.call_count, 0)
 
 
-class MiniAppMessageTests(unittest.TestCase):
-    def _run(self, chat_id, user_id, webapp_url="https://miniapp.example.com/miniapp/"):
+class SingleMessageTests(unittest.TestCase):
+    """Regression: delivering a track/media must produce exactly ONE
+    user-visible message. The per-delivery Mini App promo message used to
+    append a second text message after every successful send."""
+
+    def test_cached_track_sends_no_extra_text_message(self):
         bot = Mock()
-        bot.send_message.return_value = _msg(7)
-        with patch.object(app, "bot", bot), \
-             patch.object(app, "WEBAPP_URL", webapp_url), \
-             patch.object(app, "is_admin", lambda uid: uid == 999):
-            return app.send_miniapp_message(chat_id, user_id), bot
+        def fake_cache(key, ttl=None):
+            return "FILE_ID" if key.startswith("tgfile2:") else None
+        track = {"id": "sc1", "artist": "A", "title": "T",
+                 "url": "https://soundcloud.com/a/t", "duration": 180,
+                 "source": "soundcloud"}
+        with patch.object(app, "bot", bot), patch.object(app, "cache_get", fake_cache):
+            self.assertEqual(app.send_track(123, track, user_id=1), "ok")
+        self.assertEqual(bot.send_audio.call_count, 1)
+        self.assertEqual(bot.send_message.call_count, 0)
 
-    def test_skips_when_webapp_url_unset(self):
-        bot = Mock()
-        with patch.object(app, "bot", bot), \
-             patch.object(app, "WEBAPP_URL", ""):
-            self.assertIsNone(app.send_miniapp_message(123, 1))
-            self.assertEqual(bot.send_message.call_count, 0)
-
-    def test_skips_non_private_chats(self):
-        # Telegram rejects Web App buttons in group chats
-        bot = Mock()
-        with patch.object(app, "bot", bot), \
-             patch.object(app, "WEBAPP_URL", "https://x.example.com/"), \
-             patch.object(app, "is_admin", lambda uid: False):
-            self.assertIsNone(app.send_miniapp_message(-100123, 1))
-            self.assertEqual(bot.send_message.call_count, 0)
-
-    def test_normal_user_gets_player_button(self):
-        msg, bot = self._run(123, 1)
-        self.assertTrue(bool(msg))
-        kb = bot.send_message.call_args.kwargs["reply_markup"]
-        btn = kb.inline_keyboard[0][0]
-        self.assertEqual(btn.web_app.url, "https://miniapp.example.com/miniapp")
-
-    def test_admin_gets_admin_panel_button(self):
-        msg, bot = self._run(123, 999)
-        self.assertTrue(bool(msg))
-        kb = bot.send_message.call_args.kwargs["reply_markup"]
-        btn = kb.inline_keyboard[0][0]
-        self.assertEqual(btn.web_app.url, "https://miniapp.example.com/miniapp/#admin")
-
-
+    def test_no_send_miniapp_message_helper(self):
+        # The helper (and its per-delivery calls) were removed: the Mini App
+        # stays reachable from /start and /help, not as a second message.
+        self.assertFalse(hasattr(app, "send_miniapp_message"))
 class ParallelRecognitionTests(unittest.TestCase):
     """The card must go out while the track search runs — not after it."""
 

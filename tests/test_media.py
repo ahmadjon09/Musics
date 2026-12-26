@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlparse
 
+from media_probe import sniff_kind
+
 # Load only the downloader functions; importing app starts the bot/UI and needs GPU dependencies.
 tree = ast.parse(Path('app.py').read_text())
 names = {'MediaError', 'TooBigError', 'is_youtube_url', '_ext', 'strip_emojis', 'media_kind', 'media_item', '_fetch_picker_entry', '_media_cobalt', '_pinterest_photo'}
@@ -16,7 +18,7 @@ env = {'re': re, 'urlparse': urlparse, 'log': logging.getLogger('test'),
        'VIDEO_EXT': {'mp4', 'webm'}, 'PHOTO_EXT': {'jpg', 'jpeg', 'png', 'webp'},
        'AUDIO_EXT': {'mp3'}, 'PICKER_KINDS': {'photo': 'photo', 'video': 'video', 'gif': 'animation'},
        'PICKER_EXT': {'photo': 'jpg', 'video': 'mp4', 'animation': 'mp4'},
-       'MAX_CAROUSEL_ITEMS': 30, 'MEDIA_POOL': ThreadPoolExecutor(max_workers=2),
+       'MAX_CAROUSEL_ITEMS': 30, 'sniff_kind': sniff_kind, 'MEDIA_POOL': ThreadPoolExecutor(max_workers=2),
        'ITEM_POOL': ThreadPoolExecutor(max_workers=2)}
 exec(compile(module, 'app.py', 'exec'), env)
 

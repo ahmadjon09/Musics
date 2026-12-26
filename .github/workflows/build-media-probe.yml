@@ -1,0 +1,53 @@
+name: Build media-probe (Rust)
+on:
+  push:
+    branches: [main]
+    paths: ['rust_core/**', '.github/workflows/build-media-probe.yml']
+  pull_request:
+    paths: ['rust_core/**', '.github/workflows/build-media-probe.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit tests
+        working-directory: rust_core
+        run: cargo test
+      - name: Build release
+        working-directory: rust_core
+        run: cargo build --release
+      - name: Smoke test
+        run: |
+          BIN=rust_core/target/release/media-probe
+          "$BIN" --version
+          python3 - <<'EOF'
+          import struct
+          png = b'\x89PNG\r\n\x1a\n' + struct.pack('>I',13) + b'IHDR' + struct.pack('>II',640,480) + b'\x08\x02\x00\x00\x00' + b'\x00\x00\x00\x00'
+          open('/tmp/probe-sample.png','wb').write(png)
+          EOF
+          OUT=$("$BIN" probe /tmp/probe-sample.png)
+          echo "$OUT"
+          echo "$OUT" | grep -q '"kind":"photo"'
+          echo "$OUT" | grep -q '"width":640'
+      - name: Publish rolling release asset
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ASSET=media-probe-linux-x86_64
+          cp rust_core/target/release/media-probe "$ASSET"
+          strip "$ASSET" || true
+          sha256sum "$ASSET"
+          if gh release view media-probe-latest >/dev/null 2>&1; then
+            gh release upload media-probe-latest "$ASSET" --clobber
+          else
+            gh release create media-probe-latest "$ASSET" \
+              --title "media-probe (rolling)" \
+              --notes "Rolling build of rust_core/media-probe, downloaded by the bot on first run (see media_probe.py)."
+          fi

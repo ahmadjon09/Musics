@@ -25,8 +25,10 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
   Facebook (videos & Reels), Pinterest, Reddit, VK…
   Videos, photos and whole carousels (sent as albums). Every source has its own bounded
   fallback chain (page-JSON / fxtwitter / gallery-dl / m3u8) with clear error messages.
-  Under a video: **🎵 Find the music** (recognises the song used in it) and **🎧 Audio**
-  (the sound as MP3). Powered by a self-hosted
+  Under a video: **🎵 Find the music** (recognises the song used in it), **🎧 Audio**
+  (the sound as MP3) and **⭕ Circle** (round video note; also `/circle` as a reply to
+  any video). A direct media link is fetched before anything else, and a playlist link
+  always resolves to a single video. Powered by a self-hosted
   [cobalt](https://github.com/imputnet/cobalt) instance, with yt-dlp as a fallback
 - 🌐 **Uzbek, Russian and English** — picked automatically from the user's Telegram language;
   anyone else chooses on /start, and `/lang` (or the 🌐 button in /help) switches any time.
@@ -58,6 +60,9 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `COBALT_API_KEY` | no | API key of that instance (sent as `Authorization: Api-Key …`) |
 | `SOUNDCLOUD_COOKIE` | no | SoundCloud browser Cookie header, including `oauth_token`; stored as a Secret. Without it, SoundCloud works as a guest. |
 | `YTDLP_COOKIE_FILE` | no | Either a path outside the repo to a private Netscape-format cookie jar, or the jar's full contents pasted directly into this Secret. Used by yt-dlp for YouTube/Instagram when needed. Never commit cookies. |
+| `YTDLP_POT_PROVIDER_URL` | no | Optional bgutil PO-token provider for YouTube (e.g. `http://<host>:4416`), the HTTP server half of `bgutil-ytdlp-pot-provider`. When set, yt-dlp requests GVS PO tokens with mweb-first player clients — helps against datacenter-IP bot checks. Needs a running provider (the plugin alone mints nothing). Unset = current behaviour. |
+| `YTDLP_POT_SCRIPT_HOME` | no | Optional local checkout/build of the bgutil provider server for script-mode PO tokens (alternative to the URL above). |
+| `MEDIA_PROBE_BIN` | no | Path of the Rust `media-probe` binary (see below). Auto-downloaded to `/data/bin/media-probe` on first run when unset; the pure-Python header parser is the fallback. |
 | `YOUTUBE_SEARCH_ENABLED` | no | Set to `0` to disable YouTube results in music search (enabled by default). |
 | `WARP_ENABLED` | no | Experimental, opt-in WARP over TCP/443 for YouTube. Set `1` **only if you accept Cloudflare's WARP terms**; see below. |
 | `WARP_STATE_DIR` | no | Private directory outside the repository for the generated WARP identity and pinned client. Defaults to `~/.cache/musics-warp`. |
@@ -175,7 +180,14 @@ Running cobalt in another HF Space does not necessarily change its network reput
   so the media is tunneled from the same IP that fetched the signed stream URL (YouTube
   media URLs are IP-bound). With `YOUTUBE_PROXY`/`WARP_ENABLED`, yt-dlp uses the proxy for
   both extraction and transfer and prefers its native HLS downloader (`hls_prefer_native`).
-- **Speed knobs already enabled:** media downloads use `concurrent_fragment_downloads: 4`
+- **PO tokens (optional):** if YouTube starts answering with bot checks (`Sign in to
+  confirm you're not a bot`, 403s on format URLs), run a bgutil provider server
+  (`brainicism/bgutil-ytdlp-pot-provider`, port 4416) and set `YTDLP_POT_PROVIDER_URL`
+  (or `YTDLP_POT_SCRIPT_HOME` for script mode). The bot then asks yt-dlp for GVS PO
+  tokens with `player_client=mweb,tv,web_safari` — the client order that actually
+  triggers the token flow. A PO token mints proof-of-origin, it does not unblock a
+  flagged IP by itself: keep the WARP/proxy egress and cookies as the other layers.
+- **Speed knobs already enabled:** media downloads use `concurrent_fragment_downloads: 8`
   and `http_chunk_size: 4 MB`; YouTube **audio** tracks additionally use
   `concurrent_fragment_downloads: 8`, `http_chunk_size: 4 MB`, `fragment_retries: 10`,
   `retries: 3` and the native HLS downloader; SoundCloud direct streams download all HLS
@@ -201,6 +213,21 @@ yt-dlp alone does not support all image posts. Pinterest image pins also have a 
 YouTube extraction requires a current yt-dlp, its EJS components and a supported Node.js runtime
 (Node 20 or newer); rebuild the Space after updating dependencies. Some posts may still require
 cookies, be private, or be blocked by the source site; a runtime alone cannot bypass those restrictions.
+
+Link handling order (`_download_media_inner`): **the link itself first** — a direct
+`.mp4/.jpg/.gif/.mp3/.m3u8` URL is fetched straight away (kind sniffed from the actual
+bytes, so a GIF is sent as an animation even under an `.mp4` name); then cobalt; then
+yt-dlp with its per-source fallbacks. **One link = one post:** YouTube playlist URLs
+collapse to a single video (the `?v=` one, or the playlist's first) — a playlist link
+never downloads the whole list. Under every sent video there is a **⭕ Circle** button
+(and `/circle` as a reply to any video) that converts it to a round Telegram video note
+(square crop, ≤512 px, ≤60 s, muted — `circle_video.py`).
+
+Media kinds/dimensions/durations come from header parsing only (`media_probe.py`):
+the same std-only Rust binary lives in `rust_core/` (built by the
+`build-media-probe` workflow and published as a rolling GitHub release asset; the bot
+downloads it once to `/data/bin/` on first run, Python fallback otherwise). No full
+decode or ffprobe spawn is needed for the common cases.
 
 ### Mini App & Admin Panel
 
@@ -270,10 +297,12 @@ every failure maps to a clear i18n error message instead of a generic one:
   exception-isolated), then cobalt/yt-dlp as usual.
 - **X / Twitter** — yt-dlp runs with an X-tuned format string plus `format_sort`
   (resolution → real bitrate → direct HTTP before HLS), so the best bitrate within 720p wins.
-  If extraction finds no formats, `x_video_urls()` asks the public fxtwitter API for the
-  tweet's MP4 variants **sorted by bitrate** and downloads the best one; photo-only posts fall
-  back to the status-page/oEmbed thumbnails. `x.com` and `twitter.com` (incl. `www`/`mobile`)
-  are both recognised.
+  If extraction finds no formats, `x_media_variants()` asks the public fxtwitter API for the
+  tweet's MP4 variants **sorted by bitrate** and downloads the best one — including GIF
+  tweets (`media.gif`; X stores GIFs as silent MP4s, sent back as Telegram animations).
+  Photo-only posts fall back to the status-page/oEmbed thumbnails. `x.com` and
+  `twitter.com` (incl. `www`/`mobile`) are both recognised. Carousel GIFs are classified
+  by sniffing the downloaded bytes, never by filename.
 - **Facebook** — public videos/reels: yt-dlp → `facebook_video_url()` (page HTML
   `playable_url`/`browser_native_hd_url`, original + `mbasic` page) → cobalt. Photo/album
   posts go through gallery-dl (`story.php`/`permalink.php` are normalised to `/posts/<id>`);
@@ -364,6 +393,12 @@ python -m unittest discover -s tests              # offline — no Telegram/netw
   no `BOT_TOKEN` is required.
 - `tests/test_cache.py` covers the SQLite store (now the only backend);
   the old Neon/PostgreSQL tests were removed together with that backend.
+- `tests/test_media_probe.py` / `tests/test_circle_video.py` cover the header
+  parsers (also implemented in `rust_core/`, unit-tested by CI) and the circle
+  conversion filter/command; `tests/test_link_fixes.py` pins direct-first
+  fetching, playlist-to-single-video normalisation, POT env-gating and X GIF
+  variants. `tests/test_bot_ux.py` pins single-message delivery (no extra
+  promo text after a successful send).
 
 ### Reliability: retries, timeouts, answered callbacks
 

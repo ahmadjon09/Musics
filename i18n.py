@@ -57,6 +57,7 @@ TEXTS = {
     "btn_share": {"en": "↗ Share", "ru": "↗ Поделиться", "uz": "↗ Ulashish"},
     "btn_find_music": {"en": "🎵 Find the music", "ru": "🎵 Найти музыку", "uz": "🎵 Musiqani topish"},
     "btn_audio": {"en": "🎧 Audio", "ru": "🎧 Аудио", "uz": "🎧 Audio"},
+    "btn_circle": {"en": "⭕ Circle", "ru": "⭕ Кружок", "uz": "⭕ Circle"},
     "btn_try_inline": {"en": "🔎 Try inline search", "ru": "🔎 Inline-поиск", "uz": "🔎 Inline qidiruv"},
     "btn_share_bot": {"en": "↗ Share the bot", "ru": "↗ Поделиться ботом", "uz": "↗ Botni ulashish"},
     "btn_language": {"en": "🌐 Language", "ru": "🌐 Язык", "uz": "🌐 Til"},
@@ -183,6 +184,16 @@ TEXTS = {
         "en": "Couldn't get the audio from this video.",
         "ru": "Не удалось извлечь аудио из этого видео.",
         "uz": "Bu videodan audioni olib bo'lmadi.",
+    },
+    "circle_failed": {
+        "en": "Couldn't make a round video from this.",
+        "ru": "Не удалось сделать кружок из этого видео.",
+        "uz": "Bu videodan dumaloq video qilib bo'lmadi.",
+    },
+    "circle_hint": {
+        "en": "Reply to a video message with /circle and I'll send it back as a round video note.",
+        "ru": "Ответьте на видеосообщение командой /circle — пришлю его кружком.",
+        "uz": "Video xabarga /circle deb javob bering — dumaloq video qilib yuboraman.",
     },
     "err_too_big": {
         "en": "This file is larger than 50 MB — Telegram doesn't let bots send it.",
