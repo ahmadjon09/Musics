@@ -21,8 +21,23 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 from urllib.parse import parse_qsl, urlparse, urlunparse
+
+
+def _gallery_dl_exe():
+    """gallery-dl binary: PATH first, then the venv scripts dir (HF Spaces
+    may not put the venv bin on PATH, where pip installs gallery-dl)."""
+    found = shutil.which("gallery-dl")
+    if found:
+        return found
+    try:
+        import sysconfig
+        candidate = os.path.join(sysconfig.get_path("scripts"), "gallery-dl")
+    except Exception:
+        return "gallery-dl"
+    return candidate if os.path.isfile(candidate) else "gallery-dl"
 
 import requests
 
@@ -163,7 +178,7 @@ def facebook_video_url(url, cookie_file=None, timeout=(8, 20), session=None):
 
 def _gallery_dl_json(url, cookie_file=None, timeout=120):
     """Run gallery-dl with --dump-json; returns a list of result dicts."""
-    cmd = ["gallery-dl", "-q", "--dump-json", "--restrict-filenames", "ascii+"]
+    cmd = [_gallery_dl_exe(), "-q", "--dump-json", "--restrict-filenames", "ascii+"]
     if cookie_file:
         cmd += ["-C", cookie_file]
     cmd.append(normalize_post_url(url))

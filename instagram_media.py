@@ -9,6 +9,7 @@ session, so the caller must map login failures to a clear message (cookies go
 through ``YTDLP_COOKIE_FILE``). ``story_media_url`` is a bounded, anonymous
 page-JSON fallback for the rare public case.
 """
+import json
 import logging
 import re
 from urllib.parse import urlparse
@@ -46,6 +47,43 @@ def is_instagram_story(url):
             and parsed.path.startswith("/stories/"))
 
 
+def _story_media_from_reels_block(text, url):
+    """Media URL from the story page's preloaded reels_media JSON block.
+
+    yt-dlp's story extractor currently fails even with valid cookies (its
+    /api/v1/feed/reels_media/ endpoint 500s), while the story PAGE HTML
+    already embeds the full media item — video_versions/image_versions2
+    included (yt-dlp#17918). Returns the requested story's best media URL
+    (video preferred, photo otherwise), or None.
+    """
+    idx = text.find("xdt_api__v1__feed__reels_media")
+    if idx < 0:
+        return None
+    brace = text.find("{", idx)
+    if brace < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[brace:])
+    except Exception:
+        return None
+    items = [it for it in (obj.get("reels_media") or []) if isinstance(it, dict)]
+    if not items:
+        return None
+    story_id = (url.rstrip("/").rsplit("/", 1) or [""])[-1]
+    item = next((it for it in items if str(it.get("pk")) == story_id), items[0])
+    videos = [v for v in (item.get("video_versions") or [])
+              if isinstance(v, dict) and str(v.get("url") or "").startswith("https://")]
+    if videos:
+        videos.sort(key=lambda v: (v.get("width") or 0) * (v.get("height") or 0), reverse=True)
+        return videos[0]["url"]
+    candidates = [c for c in ((item.get("image_versions2") or {}).get("candidates") or [])
+                  if isinstance(c, dict) and str(c.get("url") or "").startswith("https://")]
+    if candidates:
+        candidates.sort(key=lambda c: (c.get("width") or 0) * (c.get("height") or 0), reverse=True)
+        return candidates[0]["url"]
+    return None
+
+
 def story_media_url(url, session=None, timeout=(6, 12)):
     """Best-effort direct media URL of a *public* story from its page JSON.
 
@@ -63,6 +101,9 @@ def story_media_url(url, session=None, timeout=(6, 12)):
     except Exception as e:  # never raise out of the bot's worker threads
         log.info("Instagram story page fetch failed (%s)", type(e).__name__)
         return None
+    parsed = _story_media_from_reels_block(text, url)
+    if parsed:
+        return parsed
     for pattern in (_STORY_VIDEO_RE, _STORY_MEDIA_RE):
         match = pattern.search(text)
         if match:

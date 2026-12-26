@@ -221,5 +221,25 @@ class CobaltRequestRetryTests(unittest.TestCase):
         self.assertTrue(kwargs.get("alwaysProxy"))
 
 
+class EngineRuntimeTests(unittest.TestCase):
+    """JS-runtime selection and login-wall error mapping (platform outages
+    traced to a missing node binary are invisible without these)."""
+
+    def test_js_runtimes_only_existing_binaries(self):
+        runtimes = app._js_runtimes()
+        self.assertIsInstance(runtimes, dict)
+        self.assertTrue(set(runtimes) <= {"deno", "node"})
+        for cfg in runtimes.values():
+            self.assertIn("path", cfg)
+
+    def test_facebook_parse_error_maps_to_login(self):
+        err = app._ytdlp_error(Exception("[facebook] 12345: Cannot parse data"))
+        self.assertEqual(err.key, "err_login")
+
+    def test_instagram_json_error_maps_to_login(self):
+        err = app._ytdlp_error(Exception("[Instagram] Failed to parse JSON: Expecting value"))
+        self.assertEqual(err.key, "err_login")
+
+
 if __name__ == "__main__":
     unittest.main()
