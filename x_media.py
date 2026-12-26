@@ -10,8 +10,9 @@ This module adds:
     and www subdomains)
   * ``x_format()`` — a format string tuned for X's HLS/MP4 variant mix,
     preferring the highest-bitrate direct MP4 ≤720p for Telegram
-  * ``x_video_urls`` — best-bitrate MP4 variants of a tweet's video via the
-    public fxtwitter API, used when yt-dlp finds no formats (fallback only)
+  * ``x_media_variants`` — best-bitrate MP4 variants of a tweet's video AND
+    its GIF (``media.gif``; X stores GIFs as silent MP4s) via the public
+    fxtwitter API, used when yt-dlp finds no formats (fallback only)
   * ``x_photo_urls`` — best-effort photos for photo-only posts (oEmbed
     thumbnail + the status page's pbs.twimg.com image URLs), used only as a
     fallback when no video can be extracted. This is explicitly *best
@@ -73,13 +74,17 @@ def x_format_sort():
 _FXTWITTER_API = "https://api.fxtwitter.com/status/{tweet_id}"
 
 
-def x_video_urls(url, session=None, timeout=(8, 15)):
-    """Best-bitrate MP4 variants of a tweet's video via the fxtwitter API.
+def x_media_variants(url, session=None, timeout=(8, 15)):
+    """Every downloadable video/GIF variant of a tweet via the fxtwitter API.
 
-    Returns ``[(mp4_url, bitrate), …]`` sorted best-first (highest bitrate
-    wins — X labels variants 256k/832k/2176k…), or ``[]``. Bounded and
-    best-effort: any failure logs and returns an empty list so the caller can
-    continue with the photo fallback / yt-dlp / cobalt.
+    Returns ``[{"url", "bitrate", "gif"}]`` best-first (highest bitrate
+    wins — X labels variants 256k/832k/2176k…). X stores GIFs as silent
+    MP4s (media type ``animated_gif``, bitrate 0) and fxtwitter surfaces
+    them under ``media.gif`` while real videos live under ``media.video``;
+    both are read here, and both variant shapes (``content_type`` /
+    ``type``) are accepted. Bounded and best-effort: any failure logs and
+    returns an empty list so the caller can continue with the photo
+    fallback / yt-dlp / cobalt.
     """
     tid = tweet_id(url)
     if not tid:
@@ -94,23 +99,31 @@ def x_video_urls(url, session=None, timeout=(8, 15)):
         log.info("fxtwitter video API failed (%s)", type(e).__name__)
         return []
     media = ((data.get("tweet") or {}).get("media") or {})
-    variants = (media.get("video") or {}).get("variants") or []
     out = []
-    for variant in variants:
-        if not isinstance(variant, dict):
-            continue
-        if (variant.get("type") or "").split(";")[0] not in ("video/mp4", ""):
-            continue
-        video_url = variant.get("url")
-        if not video_url or ".mp4" not in video_url:
-            continue
-        try:
-            bitrate = int(variant.get("bitrate") or 0)
-        except (TypeError, ValueError):
-            bitrate = 0
-        out.append((video_url, bitrate))
-    out.sort(key=lambda item: item[1], reverse=True)
+    for section, is_gif in (("video", False), ("gif", True)):
+        variants = (media.get(section) or {}).get("variants") or []
+        for variant in variants:
+            if not isinstance(variant, dict):
+                continue
+            ctype = (variant.get("content_type") or variant.get("type") or "")
+            if ctype.split(";")[0].strip().lower() not in ("video/mp4", ""):
+                continue
+            video_url = variant.get("url")
+            if not video_url or ".mp4" not in video_url:
+                continue
+            try:
+                bitrate = int(variant.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                bitrate = 0
+            out.append({"url": video_url, "bitrate": bitrate, "gif": is_gif})
+    out.sort(key=lambda item: item["bitrate"], reverse=True)
     return out
+
+
+def x_video_urls(url, session=None, timeout=(8, 15)):
+    """``[(mp4_url, bitrate), …]`` best-first — compat wrapper."""
+    return [(v["url"], v["bitrate"])
+            for v in x_media_variants(url, session=session, timeout=timeout)]
 
 
 _OEM_URL_RE = re.compile(r"https?://(?:pbs\.twimg\.com|video\.twimg\.com)/[^\s\"'<>]+")

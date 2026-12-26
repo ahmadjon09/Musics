@@ -29,6 +29,9 @@ cache.db
 cache.db-wal
 cache.db-shm
 
+# Downloaded Rust media-probe binary (built by CI, fetched at runtime)
+bin/
+
 # Browser session cookies are secrets
 cookie.txt
 cookies*.txt

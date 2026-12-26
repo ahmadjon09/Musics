@@ -1,0 +1,17 @@
+[package]
+name = "media-probe"
+version = "1.0.0"
+edition = "2021"
+description = "Header-only media prober for the Musics bot: kind, dimensions, duration, frames — no decoding."
+license = "MIT"
+
+# Std-only on purpose: the binary must build anywhere with a stock rustc
+# and stay tiny/static for download-on-first-run on the Space.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

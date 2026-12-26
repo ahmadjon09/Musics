@@ -69,6 +69,7 @@ def build_env(bot):
         'SIDE_POOL': SimpleNamespace(submit=lambda fn: None),
         'setup_bot_profile': lambda: None,
         'setup_menu_button': lambda: None,
+        'start_rust_download': lambda: None,
         'TELEGRAM_API_URL': '',
         'bot_status': '',
         'BOT_USERNAME': '',

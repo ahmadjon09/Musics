@@ -67,7 +67,7 @@ from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
 from instagram_media import (InstagramMediaIE, is_instagram_post, is_instagram_story,
                              story_media_url)
-from x_media import is_x_url, x_format, x_format_sort, x_photo_urls, x_video_urls
+from x_media import is_x_url, x_format, x_format_sort, x_media_variants, x_photo_urls
 from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post,
                             download_facebook_photos, facebook_video_url, GalleryDlError)
 from pinterest_media import is_pinterest_url, pinterest_media_url
@@ -75,6 +75,8 @@ from instagram_music import music_in_post, best_track_in_post
 from ranking import rank_results, relevance_score, pin_exact_match
 import status as _bot_status
 from miniapp import build_miniapp_app, parse_admin_ids
+from media_probe import probe_bytes as _probe_media_bytes, sniff_kind, start_rust_download
+from circle_video import CircleError, make_circle
 
 try:
     import torch
@@ -152,6 +154,11 @@ YOUTUBE_MUSIC_SEARCH = os.getenv("YOUTUBE_MUSIC_SEARCH", "1").strip().lower() no
 COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
 YTDLP_COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "").strip()
+# Optional bgutil PO-token provider for YouTube (see _pot_extractor_args):
+# YTDLP_POT_PROVIDER_URL = HTTP provider base URL (http://host:4416);
+# YTDLP_POT_SCRIPT_HOME = local bgutil-ytdlp-pot-provider server build dir.
+YTDLP_POT_PROVIDER_URL = os.getenv("YTDLP_POT_PROVIDER_URL", "").strip()
+YTDLP_POT_SCRIPT_HOME = os.getenv("YTDLP_POT_SCRIPT_HOME", "").strip()
 GALLERY_DL_COOKIE_FILE = os.getenv("GALLERY_DL_COOKIE_FILE", "").strip()
 SOUNDCLOUD_COOKIE = os.getenv("SOUNDCLOUD_COOKIE", "").strip()
 YOUTUBE_SEARCH_ENABLED = os.getenv("YOUTUBE_SEARCH_ENABLED", "1").strip().lower() not in ("0", "false", "no")
@@ -412,8 +419,45 @@ def _with_youtube_proxy(url, attempt):
         raise
 
 
+def _pot_extractor_args():
+    """PO-token (POT) provider wiring for YouTube (bgutil yt-dlp plugin).
+
+    YouTube increasingly answers datacenter-IP extraction with GVS PO-token
+    checks (403 / "Sign in to confirm you're not a bot"). The bgutil plugin
+    (in requirements.txt) mints tokens via a provider server. This helper
+    only activates when the operator configured one — nothing changes
+    otherwise, and the WARP egress + cookies + EJS JS solver remain the
+    primary defence. The mweb-first player_client list is what actually
+    triggers the GVS token flow (the default visionos/web clients fail with
+    LOGIN_REQUIRED before a token is ever requested). Env is read per call
+    so tests/operators can toggle it without a restart of the import.
+    """
+    provider_url = os.getenv("YTDLP_POT_PROVIDER_URL", "").strip()
+    script_home = os.getenv("YTDLP_POT_SCRIPT_HOME", "").strip()
+    if not provider_url and not script_home:
+        return {}
+    args = {"youtube": {"player_client": ["mweb", "tv", "web_safari"]}}
+    if provider_url:
+        args["youtubepot-bgutilhttp"] = {"base_url": provider_url}
+    if script_home:
+        args["youtubepot-bgutilscript"] = {"server_home": script_home}
+    return args
+
+
+def _apply_pot_options(url, options):
+    """Merge PO-token extractor args into yt-dlp options (YouTube only)."""
+    if not is_youtube_url(url):
+        return options
+    pot = _pot_extractor_args()
+    if not pot:
+        return options
+    merged = {**(options.get("extractor_args") or {}), **pot}
+    return {**options, "extractor_args": merged}
+
+
 @contextmanager
 def ytdlp_options_for_url(url, options, guest=False):
+    options = _apply_pot_options(url, options)
     """Keep SoundCloud's OAuth cookie scoped to SoundCloud; use the general jar elsewhere."""
     if guest:
         yield options
@@ -1160,7 +1204,11 @@ def _probe_duration(path):
 
 
 def _probe_bytes_duration(data):
-    """Duration of an in-memory audio blob (writes a temp file for ffprobe)."""
+    """Duration of an in-memory audio blob. Header parse (media_probe) first
+    — no temp file, no ffprobe spawn; ffprobe remains the fallback."""
+    duration = _probe_media_bytes(data).get("duration")
+    if duration:
+        return duration
     with ram_tempdir() as d:
         path = os.path.join(d, "probe")
         with open(path, "wb") as f:
@@ -1666,10 +1714,20 @@ def _fetch_picker_entry(index, entry):
     except Exception as e:  # skip one broken / too big slide, keep the rest
         log.info("carousel item %d skipped: %s", index, e)
         return None
-    if kind == "photo" and ctype.startswith("video/"):
+    # Trust the BYTES over the picker label: X serves GIFs as silent MP4 and
+    # cobalt picker entries for carousels can be mislabelled — a GIF saved
+    # as .mp4 (or an MP4 as .jpg) is exactly what Telegram refuses to send.
+    real = sniff_kind(data)
+    if real:
+        kind = real
+    elif kind == "photo" and ctype.startswith("video/"):
         kind = "video"
     ext = _ext(entry["url"])
-    ext = ext if ext in PHOTO_EXT | VIDEO_EXT else PICKER_EXT[kind]
+    if kind == "animation" and data[:6] in (b"GIF87a", b"GIF89a"):
+        ext = "gif"
+    elif ext not in PHOTO_EXT | VIDEO_EXT or (kind == "video" and ext == "gif") \
+            or (kind == "animation" and ext in VIDEO_EXT):
+        ext = PICKER_EXT[kind]
     return media_item(kind, data, f"{index:02d}.{ext}")
 
 
@@ -1898,7 +1956,7 @@ def _source_video_item(video_url, name):
                            "bv*[height<=720]+ba/b"),
                 "merge_output_format": "mp4", "max_filesize": MAX_UPLOAD_BYTES,
                 "socket_timeout": 15, "retries": 1, "js_runtimes": {"node": {}},
-                "concurrent_fragment_downloads": 4,
+                "concurrent_fragment_downloads": 8,
             }
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.extract_info(video_url, download=True)
@@ -1914,10 +1972,13 @@ def _source_video_item(video_url, name):
             return {"items": [media_item(media_kind(files[0]), data, f"{name}.{ext}")],
                     "title": None}
     blob, ctype = fetch_limited(video_url)
-    kind = media_kind(name + ".mp4", ctype)
+    # Bytes beat labels: a real GIF stored under an .mp4 name (and vice
+    # versa) is what made Telegram refuse X GIFs and carousel GIFs.
+    kind = sniff_kind(blob) or media_kind(name + ".mp4", ctype)
     if kind not in ("video", "animation"):
         kind = "video"
-    return {"items": [media_item(kind, blob, f"{name}.mp4")], "title": None}
+    ext = "gif" if kind == "animation" and blob[:6] in (b"GIF87a", b"GIF89a") else "mp4"
+    return {"items": [media_item(kind, blob, f"{name}.{ext}")], "title": None}
 
 
 def _pinterest_video_fallback(url, opts=None):
@@ -1935,20 +1996,29 @@ def _pinterest_video_fallback(url, opts=None):
 
 
 def _x_video_fallback(url, opts=None):
-    """X/Twitter: best-bitrate MP4 of the tweet's video via fxtwitter.
+    """X/Twitter: best-bitrate MP4 of the tweet's video (or GIF) via fxtwitter.
 
     Used only when yt-dlp found no formats (private/geo/syndication quirks);
-    picks the highest-bitrate variant so quality matches the post.
+    picks the highest-bitrate variant so quality matches the post. GIF
+    tweets surface under fxtwitter's ``media.gif`` — X stores them as
+    silent MP4s, and they are sent back as Telegram animations.
     """
     if not is_x_url(url):
         return None
-    for video_url, _bitrate in x_video_urls(url):
+    for variant in x_media_variants(url):
         try:
-            return _source_video_item(video_url, "x")
+            result = _source_video_item(variant["url"], "x")
         except TooBigError:
             raise
         except Exception as e:
             log.info("X variant download failed (%s)", type(e).__name__)
+            continue
+        if result:
+            if variant.get("gif"):
+                for item in result["items"]:
+                    if item["kind"] == "video":
+                        item["kind"] = "animation"
+            return result
     return None
 
 
@@ -1992,6 +2062,11 @@ def _media_ytdlp_once(url, proxy):
     with ram_tempdir() as d:
         opts = {
             "quiet": True, "no_warnings": True, "noprogress": True,
+            # One link = one post: a playlist URL must never download the
+            # whole list (YouTube playlists are pre-collapsed to a single
+            # video in _download_media_inner; carousels are multi_video
+            # results and keep their MAX_CAROUSEL_ITEMS cap below).
+            "noplaylist": True,
             "outtmpl": os.path.join(d, "%(autonumber)03d.%(ext)s"),
             # H.264 MP4 up to 720p plays everywhere in Telegram
             "format": ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/b[height<=720][ext=mp4]/"
@@ -2003,7 +2078,9 @@ def _media_ytdlp_once(url, proxy):
             "socket_timeout": 20,
             "retries": 2,
             "js_runtimes": {"node": {}},
-            "concurrent_fragment_downloads": 4,
+            # 8 parallel fragments: DASH/HLS posts arrive several times
+            # faster than the old single-file-per-fragment pace.
+            "concurrent_fragment_downloads": 8,
             "http_chunk_size": 4 * 1024 * 1024,
         }
         if proxy is not None:
@@ -2071,7 +2148,10 @@ def _media_ytdlp_once(url, proxy):
                 if os.path.getsize(path) > MAX_UPLOAD_BYTES:
                     return None
                 with open(path, "rb") as f:
-                    return media_item(media_kind(path), f.read(), os.path.basename(path))
+                    data = f.read()
+                # sniff the bytes (a GIF yt-dlp named .mp4 must still go
+                # out as an animation, not a broken "video")
+                return media_item(sniff_kind(data) or media_kind(path), data, os.path.basename(path))
             items = [i for i in ITEM_POOL.map(read_item, files) if i]
             if items:
                 return {"items": items, "title": strip_emojis(info.get("title")) or None}
@@ -2098,6 +2178,102 @@ def _media_ytdlp_once(url, proxy):
         raise MediaError("err_download")
 
 
+DIRECT_MEDIA_EXT = VIDEO_EXT | PHOTO_EXT | AUDIO_EXT | {"gif", "webp", "m3u8"}
+
+
+def _direct_media_ext(url):
+    """File extension when the URL itself points at a media file, else ''."""
+    ext = _ext(urlparse(url).path)
+    return ext if ext in DIRECT_MEDIA_EXT else ""
+
+
+def _media_direct(url):
+    """The link IS the media (direct .mp4/.jpg/.gif/.mp3 file, or an .m3u8
+    stream): fetch it immediately — no cobalt round-trip, no extractor
+    guessing. Returns the download_media result, or None to let the normal
+    cobalt → yt-dlp chain handle the URL. TooBigError propagates (the user
+    pasted an oversized direct file; that is the correct answer)."""
+    ext = _direct_media_ext(url)
+    if not ext:
+        return None
+    if ext == "m3u8":
+        return _source_video_item(url, "direct")
+    try:
+        blob, ctype = fetch_limited(url)
+    except TooBigError:
+        raise
+    except Exception as e:
+        log.info("direct media fetch failed (%s); falling back", type(e).__name__)
+        return None
+    kind = sniff_kind(blob) or media_kind(url, ctype)
+    if kind == "document":
+        return None
+    return {"items": [media_item(kind, blob, "direct." + ext)], "title": None}
+
+
+def _youtube_path_video_id(url):
+    """youtu.be/<id> short links carry the video id in the path, not ?v=."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("youtu.be", "www.youtu.be"):
+        return parsed.path.strip("/").split("/")[0] or None
+    return None
+
+
+def _strip_youtube_playlist_params(url):
+    """watch?v=X&list=Y&index=N → watch?v=X (one video, not the playlist)."""
+    if not is_youtube_url(url):
+        return url
+    parsed = urlparse(url)
+    params = dict(parse_qsl(parsed.query))
+    if "v" not in params and not _youtube_path_video_id(url):
+        return url
+    params.pop("list", None)
+    params.pop("index", None)
+    query = "&".join(f"{k}={quote_plus(v)}" for k, v in params.items())
+    return parsed._replace(query=query).geturl()
+
+
+def _youtube_first_video_url(url):
+    """Bare playlist URL (list=…, no v=) → its first video's watch URL.
+
+    Cobalt already returns a playlist's first video; this is the yt-dlp
+    path equivalent so a pasted playlist link downloads ONE video, never
+    the whole list. Returns None when resolution fails (caller keeps the
+    original URL)."""
+    cached = cache_get("ytfirst:" + url, ttl=MEDIA_TTL)
+    if cached:
+        return cached
+    try:
+        opts = {**_youtube_options(), "extract_flat": "in_playlist", "playlistend": 1}
+        with ytdlp_options_for_url(url, opts) as cookie_opts:
+            with yt_dlp.YoutubeDL(cookie_opts) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+        for entry in info.get("entries") or []:
+            vid = entry.get("id")
+            if vid:
+                watch = f"https://www.youtube.com/watch?v={vid}"
+                cache_set("ytfirst:" + url, watch)
+                return watch
+    except Exception as e:
+        log.info("playlist first-video resolution failed (%s)", type(e).__name__)
+    return None
+
+
+def _normalize_media_url(url):
+    """One link = one post. YouTube playlist links collapse to a single
+    video (the ?v= one, or the playlist's first) before any downloader
+    sees them — cobalt, yt-dlp and direct fetch all get the same URL."""
+    if is_youtube_url(url):
+        query = parse_qsl(urlparse(url).query, keep_blank_values=True)
+        keys = {k for k, _ in query}
+        if "v" in keys or _youtube_path_video_id(url):
+            return _strip_youtube_playlist_params(url)
+        if "list" in keys:
+            return _youtube_first_video_url(url) or url
+    return url
+
+
 def download_media(url):
     """Download a post. Returns {"items": [{"kind", "data", "name"}], "title"}."""
     _bot_status.add_request()
@@ -2111,6 +2287,11 @@ def download_media(url):
 
 
 def _download_media_inner(url):
+    url = _normalize_media_url(url)
+    # 1) the link itself is the media file → send it right away
+    direct = _media_direct(url)
+    if direct:
+        return direct
     cobalt_error = None
     if COBALT_API_URL:
         try:
@@ -2972,32 +3153,6 @@ def upload_track(track, chat_id, reply_markup=None, disable_notification=False, 
     return msg
 
 
-def send_miniapp_message(chat_id, user_id=None, reply_to=None):
-    """Send a small 'open the Mini App' message with a Web App button (private chats).
-
-    Admins get the Admin Panel button (which opens the Dashboard tab); everyone else gets the
-    player button. Best-effort — Telegram rejects Web App buttons in group chats, so this is
-    skipped there.
-    """
-    if not WEBAPP_URL or not is_private(chat_id):
-        return None
-    admin = is_admin(user_id)
-    text = t("miniapp_admin_hint") if admin else t("miniapp_hint")
-    base = WEBAPP_URL.rstrip("/")
-    url = base + ("/#admin" if admin else "")
-    kb = types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton(
-        t("btn_admin_panel") if admin else t("btn_open_miniapp"),
-        web_app=types.WebAppInfo(url)))
-    try:
-        return bot.send_message(chat_id, text, reply_markup=kb,
-                                reply_parameters=reply_params(reply_to),
-                                link_preview_options=NO_PREVIEW)
-    except Exception as e:
-        log.info("miniapp message send failed (%s)", type(e).__name__)
-        return None
-
-
 def send_track(chat_id, track, user_id=None):
     """Send the track. Returns "ok", "protected" or "error"."""
     kb = audio_keyboard(track)
@@ -3006,7 +3161,6 @@ def send_track(chat_id, track, user_id=None):
         try:
             bot.send_audio(chat_id, cached_id, caption=audio_caption(track), reply_markup=kb,
                            timeout=UPLOAD_TIMEOUT)
-            send_miniapp_message(chat_id, user_id)
             return "ok"
         except Exception:
             log.info("cached file_id expired, downloading again")
@@ -3018,7 +3172,6 @@ def send_track(chat_id, track, user_id=None):
         with chat_action(chat_id, "upload_document"):
             upload_track(track, chat_id, reply_markup=kb, loading=loading)
         log.info("sent %s in %.1fs", track["url"], time.monotonic() - started)
-        send_miniapp_message(chat_id, user_id)
         return "ok"
     except ProtectedTrackError as e:
         log.info("protected track %s: %s", track["url"], e)
@@ -3240,6 +3393,7 @@ def media_keyboard(key):
     kb = types.InlineKeyboardMarkup()
     kb.row(types.InlineKeyboardButton(t("btn_find_music"), callback_data=f"fm:{key}"),
            types.InlineKeyboardButton(t("btn_audio"), callback_data=f"ma:{key}"))
+    kb.row(types.InlineKeyboardButton(t("btn_circle"), callback_data=f"vc:{key}"))
     return kb
 
 
@@ -3301,8 +3455,15 @@ def _send_one(chat_id, item, reply_to=None, caption=None, reply_markup=None):
 def _send_group(chat_id, chunk, reply_to, caption):
     media = []
     for i, item in enumerate(chunk):
-        cls = types.InputMediaPhoto if item["kind"] == "photo" else types.InputMediaVideo
-        extra = {} if item["kind"] == "photo" else {"supports_streaming": True}
+        # Animations must go out as InputMediaAnimation — wrapping GIF
+        # bytes in InputMediaVideo is what Telegram refused for carousel
+        # GIFs ("Wrong file type" on the whole album).
+        if item["kind"] == "photo":
+            cls, extra = types.InputMediaPhoto, {}
+        elif item["kind"] == "animation":
+            cls, extra = types.InputMediaAnimation, {}
+        else:
+            cls, extra = types.InputMediaVideo, {"supports_streaming": True}
         media.append(cls(_input_file(item), caption=caption if i == 0 else None, **extra))
     try:
         msgs = bot.send_media_group(chat_id, media, reply_parameters=reply_params(reply_to),
@@ -3379,7 +3540,6 @@ def handle_link(message, url, user_id=None):
     if cached:
         try:
             send_media_items(chat_id, [{"kind": k, "file_id": fid} for k, fid in cached], key, reply_to)
-            send_miniapp_message(chat_id, user_id)
             return
         except Exception as e:
             log.info("cached media expired (%s), downloading again", e)
@@ -3437,7 +3597,6 @@ def handle_link(message, url, user_id=None):
         note = _instagram_music_note(url)
         if note:
             bot.send_message(chat_id, note, reply_parameters=reply_params(reply_to))
-    send_miniapp_message(chat_id, user_id)
 
 
 def _message_video(message):
@@ -3470,7 +3629,6 @@ def send_post_audio(message, key, user_id=None):
     if cached_id:
         try:
             bot.send_audio(chat_id, cached_id, caption=audio_caption(), reply_parameters=reply_params(reply_to))
-            send_miniapp_message(chat_id, user_id)
             return
         except Exception:
             pass
@@ -3497,7 +3655,6 @@ def send_post_audio(message, key, user_id=None):
                 if msg:
                     if msg.audio:
                         cache_set("tgpostaudio:" + key, msg.audio.file_id)
-                    send_miniapp_message(chat_id, user_id)
                     return
                 log.info("in-place post audio edit failed, sending a fresh message")
             audio.seek(0)
@@ -3524,7 +3681,37 @@ def send_post_audio(message, key, user_id=None):
         return
     if msg.audio:
         cache_set("tgpostaudio:" + key, msg.audio.file_id)
-    send_miniapp_message(chat_id, user_id)
+
+
+def send_circle(chat_id, data, reply_to=None):
+    """Convert video bytes to a Telegram round video_note and send it.
+    Conversion lives in circle_video.py (one ffmpeg pass, ≤60 s square)."""
+    video = io.BytesIO(make_circle(data))
+    video.name = "circle.mp4"
+    with chat_action(chat_id, "upload_video_note"):
+        return bot.send_video_note(chat_id, video, reply_parameters=reply_params(reply_to),
+                                   timeout=UPLOAD_TIMEOUT)
+
+
+def send_circle_for_key(chat_id, key, reply_to=None):
+    """'⭕ Circle' button under a sent video: reuse the file_id Telegram
+    already has for that post when possible; download the post again as
+    a fallback. Raises CircleError when no video source is available."""
+    source = cache_get("media:" + key, ttl=None) or {}
+    url = source.get("url")
+    sent = cache_get("tgmedia:" + url, ttl=None) if url else None
+    for kind, file_id in sent or []:
+        if kind in ("video", "animation") and file_id:
+            data = bot.download_file(bot.get_file(file_id).file_path)
+            send_circle(chat_id, data, reply_to)
+            return
+    if url:
+        result = download_media(url)
+        for item in result["items"]:
+            if item["kind"] in ("video", "animation"):
+                send_circle(chat_id, item["data"], reply_to)
+                return
+    raise CircleError("no video source for this post")
 
 
 # ---------- texts ----------
@@ -3601,7 +3788,7 @@ def help_rich_html(user_id=None):
 
     The same text as the classic help is reused (raw newlines become <br>); the buttons live
     inside the message body as <tg-button-row> / <tg-button> elements instead of a reply
-    keyboard. The Mini App button (private chats only) mirrors send_miniapp_message — admins
+    keyboard. The Mini App button (private chats only) gets the same treatment — admins
     get the Admin Panel button, everyone else the player button.
     """
     head = help_text().replace("\n", "<br>")
@@ -3775,6 +3962,28 @@ if bot:
             return
         send_lyrics(message.chat.id, query=query, reply_to=message.message_id)
 
+    @bot.message_handler(commands=["circle"])
+    @localized
+    @guarded
+    def cmd_circle(message):
+        """Reply to a video/animation/video-note with /circle → round video."""
+        replied = message.reply_to_message
+        media = None
+        if replied:
+            media = replied.video or replied.animation or replied.video_note
+            if not media and replied.document and \
+                    (replied.document.mime_type or "").startswith("video/"):
+                media = replied.document
+        if not media:
+            bot.reply_to(message, t("circle_hint"))
+            return
+        try:
+            data = bot.download_file(bot.get_file(media.file_id).file_path)
+            send_circle(message.chat.id, data, reply_to=replied.message_id)
+        except Exception as e:
+            log.info("circle conversion failed (%s)", type(e).__name__)
+            bot.reply_to(message, t("circle_failed"))
+
     @bot.message_handler(commands=["cache"])
     @localized
     @guarded
@@ -3886,7 +4095,7 @@ if bot:
         # Answer EVERY callback immediately (with retry): the download below can
         # take a minute, and answering only afterwards is what caused the
         # "query too old" / read-timeout errors in the logs.
-        if kind in ("il", "dl", "fm", "ma"):
+        if kind in ("il", "dl", "fm", "ma", "vc"):
             safe_answer_callback(call, t("loading"))
         elif kind == "sim":
             safe_answer_callback(call, t("loading"))
@@ -3932,6 +4141,17 @@ if bot:
             return
         if kind == "ma":
             send_post_audio(call.message, value, user_id=call.from_user.id)
+            return
+        if kind == "vc":
+            try:
+                send_circle_for_key(chat_id, value, reply_to=message_id)
+            except Exception as e:
+                log.info("circle conversion failed (%s)", type(e).__name__)
+                try:
+                    bot.send_message(chat_id, t("circle_failed"),
+                                     reply_parameters=reply_params(message_id))
+                except Exception:
+                    pass
             return
 
         session = _recall(chat_id, message_id)
@@ -4007,6 +4227,10 @@ def _close_all_connections():
 
 def run_bot():
     global bot_status, BOT_USERNAME
+    # Fetch the Rust media-probe binary in the background (one-time, into
+    # the HF Bucket /data/bin); the Python header parser covers everything
+    # until it lands — and forever if the download is unavailable.
+    start_rust_download()
     while True:
         try:
             # Close every connection from the previous attempt FIRST — a stale
