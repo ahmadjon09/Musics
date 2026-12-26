@@ -1,22 +1,28 @@
 // handlers/message.js — text commands, plain-text search, media
-// recognition, and link -> audio extraction.
+// recognition, round-video conversion, and link handling.
 //
-// Media routing (the tgcloud side of "video/audio separation"):
+// Routing summary (see lib/flow.js for the flows):
+//   /round (reply to a video, or a video with caption "/round")
+//     -> server /roundify -> round video message
 //   audio / voice / video / video_note / audio-video document
-//     -> bytes to the audio engine (ffmpeg lives there; a V8 isolate
-//        has no ffmpeg, no fs and no WASM — see lib/flow.js)
-//   a URL in the text
-//     -> server /extract-audio (yt-dlp + ffmpeg on the Space)
-//   anything else
+//     -> bytes to the audio engine for recognition (ffmpeg lives there;
+//        a V8 isolate has no ffmpeg, no fs and no WASM)
+//   a URL in the text (lib/text.js linkKind):
+//     playlist URL -> hint to use /playlist
+//     music URL    -> server /extract-audio
+//     other URL    -> server /extract-media (X/Threads/IG/... posts,
+//                     photos + GIFs + videos + carousels preserved)
+//   anything else in private chats
 //     -> music search
+// In group chats only commands, media, links, replies to the bot and
+// @mentions are handled — plain chatter is ignored silently.
 
-import { api } from 'sdk';
+import * as botsetup from '../lib/botsetup.js';
 import * as flow from '../lib/flow.js';
 import * as server from '../lib/server.js';
 import * as store from '../lib/store.js';
 import { adminKeyboard, helpKeyboard, historyKeyboard, languageKeyboard } from '../lib/keyboards.js';
-import { esc, findUrl, t } from '../lib/text.js';
-
+import { esc, findUrl, linkKind, shouldHandleMessage, t } from '../lib/text.js';
 
 function parseCommand(text) {
   const m = String(text || '').match(/^\/([a-zA-Z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/);
@@ -24,15 +30,24 @@ function parseCommand(text) {
   return { name: m[1].toLowerCase(), args: (m[2] || '').trim() };
 }
 
-let _botUsername = null;
 async function showHelp(chatId, lang) {
-  if (!_botUsername) {
-    try { _botUsername = (await api.getMe())?.username || null; } catch { _botUsername = null; }
-  }
-  const me = _botUsername ? `@${_botUsername}` : '@bot';
+  const username = await botsetup.botUsername();
+  const me = username ? `@${username}` : '@bot';
   await flow.safeSend(chatId, t(lang, 'help', { me: esc(me) }), {
     reply_markup: helpKeyboard(lang),
     link_preview_options: { is_disabled: true },
+  });
+}
+
+async function adminPanelText(lang) {
+  const maint = await store.maintenanceOn();
+  const space = (await server.spaceUrl().catch(() => '')) || '—';
+  return t(lang, 'admin_panel', {
+    state: maint ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off'),
+    users: await store.countUsers(),
+    cache: await store.countCache(),
+    space: esc(space),
+    profile: await botsetup.botProfileVersion(),
   });
 }
 
@@ -41,15 +56,47 @@ export default async function (message) {
   const user = message.from;
   if (!chatId || !user) return;
 
+  const text = String(message.text || message.caption || '');
+  const command = parseCommand(text);
+
+  // Group-noise gate first: ignored chatter costs no DB writes and
+  // produces no messages at all.
+  if (message.chat?.type && message.chat.type !== 'private') {
+    const username = await botsetup.botUsername().catch(() => null);
+    if (!shouldHandleMessage(message, username)) return;
+  }
+
   const row = await flow.ensureUser(user);
   const lang = flow.langOf(row, user);
   const admin = await flow.isAdminUser(row, user);
-  const text = String(message.text || message.caption || '');
-  const command = parseCommand(text);
+
+  // The bot configures its own profile (names, localized descriptions
+  // and commands) the first time an admin talks to it — and after every
+  // BOT_PROFILE_VERSION bump.
+  if (admin) {
+    await botsetup.ensureBotProfile().catch(() => false);
+  }
 
   // Maintenance gate: admins always pass; /start and /help stay readable.
   if ((await store.maintenanceOn()) && !admin && !(command && ['start', 'help'].includes(command.name))) {
     await flow.safeSend(chatId, t(lang, 'maintenance_hold'));
+    return;
+  }
+
+  // /round targets the replied-to video, or the video this very message
+  // carries (caption command). Must run before recognition routing.
+  if (command?.name === 'round') {
+    const replied = message.reply_to_message;
+    const target = replied && flow.mediaFileOf(replied)
+      ? replied
+      : flow.mediaFileOf(message)
+        ? message
+        : null;
+    if (!target) {
+      await flow.safeSend(chatId, t(lang, 'round_usage'));
+      return;
+    }
+    await flow.roundifyMessage({ chatId, lang, message: target });
     return;
   }
 
@@ -96,6 +143,19 @@ export default async function (message) {
         await flow.doSearch({ chatId, lang, query: command.args, userId: user.id, replyToMessageId: message.message_id });
         return;
       }
+      case 'playlist': {
+        const url = findUrl(command.args) || command.args;
+        if (!url || !/^https?:\/\//i.test(url)) {
+          await flow.safeSend(chatId, t(lang, 'playlist_usage'));
+          return;
+        }
+        await flow.startPlaylist({ chatId, lang, url, userId: user.id, replyToMessageId: message.message_id });
+        return;
+      }
+      case 'round':
+        // Unreachable (handled above); kept as a safe fallback.
+        await flow.safeSend(chatId, t(lang, 'round_usage'));
+        return;
       case 'lyrics': {
         const replied = message.reply_to_message;
         const track = replied?.audio
@@ -144,8 +204,8 @@ export default async function (message) {
         try {
           const h = await server.health();
           await flow.safeSend(chatId, t(lang, 'ping_ok', { core: h.core, yt: h.yt_dlp }));
-        } catch (e) {
-          await flow.safeSend(chatId, `🏓 ⚠️ ${esc(e.message || 'unreachable')}`);
+        } catch {
+          await flow.safeSend(chatId, t(lang, 'ping_fail'));
         }
         return;
       }
@@ -154,12 +214,16 @@ export default async function (message) {
           await flow.safeSend(chatId, t(lang, 'admin_only'));
           return;
         }
-        const maint = await store.maintenanceOn();
-        await flow.safeSend(chatId, t(lang, 'admin_panel', {
-          state: maint ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off'),
-          users: await store.countUsers(),
-          cache: await store.countCache(),
-        }), { reply_markup: adminKeyboard(lang) });
+        await flow.safeSend(chatId, await adminPanelText(lang), { reply_markup: adminKeyboard(lang) });
+        return;
+      }
+      case 'setupbot': {
+        if (!admin) {
+          await flow.safeSend(chatId, t(lang, 'admin_only'));
+          return;
+        }
+        const ok = await botsetup.ensureBotProfile(true);
+        await flow.safeSend(chatId, t(lang, ok ? 'setup_done' : 'setup_failed'));
         return;
       }
       case 'setspace': {
@@ -182,14 +246,25 @@ export default async function (message) {
     }
   }
 
-  // Links: music links and other video links both become audio via the
-  // engine's extract-audio endpoint.
+  // Links by kind: playlist (needs /playlist), music (audio), everything
+  // else as a media post (photos / GIFs / videos / carousels).
   const url = findUrl(text);
   if (url) {
-    await flow.extractAudioFromLink({ chatId, lang, url, replyToMessageId: message.message_id });
-    return;
+    const kind = linkKind(url);
+    if (kind === 'playlist') {
+      await flow.safeSend(chatId, t(lang, 'playlist_hint'));
+      return;
+    }
+    if (kind === 'media') {
+      await flow.deliverLinkMedia({ chatId, lang, url, replyToMessageId: message.message_id });
+      return;
+    }
+    if (kind === 'audio') {
+      await flow.extractAudioFromLink({ chatId, lang, url, replyToMessageId: message.message_id });
+      return;
+    }
   }
 
-  // Plain text = search (legacy behavior).
+  // Plain text = search (legacy behavior, private chats and bot mentions).
   await flow.doSearch({ chatId, lang, query: text.trim(), userId: user.id, replyToMessageId: message.message_id });
 }

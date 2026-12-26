@@ -19,6 +19,7 @@ import {
 import {
   chunkText,
   esc,
+  findUrl,
   formatDuration,
   isPrivateChat,
   parseSourceKey,
@@ -33,13 +34,20 @@ const GETFILE_MAX_BYTES = 20 * 1024 * 1024;
 
 export async function ensureUser(user) {
   if (!user?.id) return null;
-  return store.upsertUser({
+  // Merge with the stored row first: isAdmin must be
+  // (config ADMIN_IDS) OR (already admin in DB) — previously a config
+  // without the id overwrote DB admins back to false on every message,
+  // which is why admin commands "did not work". Username/first name are
+  // likewise preserved when Telegram omits them.
+  const existing = await store.getUser(user.id).catch(() => null);
+  const row = await store.upsertUser({
     id: user.id,
-    username: user.username,
-    firstName: user.first_name,
-    language: userLang(null, user),
-    isAdmin: server.isAdminId(user.id),
+    username: user.username || existing?.username || null,
+    firstName: user.first_name || existing?.firstName || null,
+    language: existing?.language || userLang(null, user),
+    isAdmin: Boolean(existing?.isAdmin) || server.isAdminId(user.id),
   });
+  return row;
 }
 
 export function langOf(row, user) {
@@ -83,6 +91,27 @@ async function sendLoading(chatId, lang, replyToMessageId) {
   return sent?.message_id || null;
 }
 
+export async function deleteMessageSafe(chatId, messageId) {
+  if (!messageId) return;
+  try {
+    await api.deleteMessage({ chat_id: chatId, message_id: messageId });
+  } catch {
+    /* best effort only */
+  }
+}
+
+// Finish a loading placeholder with a final text. The user must never
+// see BOTH the placeholder and a duplicate copy: edit in place when
+// possible, otherwise delete the placeholder before sending fresh.
+export async function settleLoading(chatId, loadingId, text, extra = {}) {
+  if (loadingId && (await safeEdit(chatId, loadingId, text, extra))) return true;
+  if (loadingId) await deleteMessageSafe(chatId, loadingId);
+  await safeSend(chatId, text, extra);
+  return true;
+}
+
+
+
 // ------------------------------------------------------------------ results
 
 export function resultsText(lang, tracks, page, header = '') {
@@ -99,20 +128,20 @@ export function resultsText(lang, tracks, page, header = '') {
   return lines.join('\n').trim();
 }
 
-export async function deliverResults({ chatId, lang, tracks, header = '', query = '', userId, loadingMessageId = null, emptyText = null }) {
+export async function deliverResults({ chatId, lang, tracks, header = '', query = '', userId, loadingMessageId = null, emptyText = null, downloadAll = false }) {
   if (!tracks?.length) {
     const text = emptyText || t(lang, 'nothing_found', { q: '' }).trim();
-    if (loadingMessageId && (await safeEdit(chatId, loadingMessageId, text))) return;
-    await safeSend(chatId, text);
+    await settleLoading(chatId, loadingMessageId, text);
     return null;
   }
   const sessionId = await store.saveSession({ chatId, userId, query, header, tracks });
   const text = resultsText(lang, tracks, 1, header);
-  const kb = resultsKeyboard(lang, sessionId, tracks, 1);
-  if (loadingMessageId && (await safeEdit(chatId, loadingMessageId, text, { reply_markup: kb }))) {
-    return sessionId;
+  const kb = resultsKeyboard(lang, sessionId, tracks, 1, { downloadAll });
+  if (loadingMessageId) {
+    await settleLoading(chatId, loadingMessageId, text, { reply_markup: kb });
+  } else {
+    await safeSend(chatId, text, { reply_markup: kb });
   }
-  await safeSend(chatId, text, { reply_markup: kb });
   return sessionId;
 }
 
@@ -124,9 +153,7 @@ export async function doSearch({ chatId, lang, query, userId, header = '', reply
     tracks = await server.search(query, 30);
   } catch (e) {
     console.error('search failed', e?.code || e);
-    const text = t(lang, 'search_failed');
-    if (loading && (await safeEdit(chatId, loading, text))) return null;
-    await safeSend(chatId, text);
+    await settleLoading(chatId, loading, t(lang, 'search_failed'));
     return null;
   }
   tracks = (tracks || []).filter((tr) => tr.title && tr.id);
@@ -152,20 +179,22 @@ function mimeFor(ext) {
   return ext === 'm4a' ? 'audio/mp4' : ext === 'ogg' ? 'audio/ogg' : 'audio/mpeg';
 }
 
-export async function playTrack({ chatId, lang, track, userId, replyToMessageId = null }) {
+export async function playTrack({ chatId, lang, track, userId, replyToMessageId = null, keyboard = true }) {
   if (!track?.id) {
     await safeSend(chatId, t(lang, 'track_failed'));
     return null;
   }
   const key = trackSourceKey(track);
   await store.cacheSet(`track:${key}`, track, 7 * 86400);
-  const kb = audioKeyboard(lang, key, { shareQuery: `${track.artist || ''} ${track.title || ''}` });
+  const kb = keyboard
+    ? audioKeyboard(lang, key, { shareQuery: `${track.artist || ''} ${track.title || ''}` })
+    : null;
   const base = {
     chat_id: chatId,
     title: track.title,
     performer: track.artist,
     duration: track.duration || undefined,
-    reply_markup: kb,
+    ...(kb ? { reply_markup: kb } : {}),
     ...(replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {}),
   };
   const cachedFileId = await store.getFileId(key);
@@ -310,8 +339,7 @@ export async function recognizeMessage({ chatId, lang, message, userId }) {
     bytes = await api.getFileContent(file.file_id);
   } catch (e) {
     console.error('getFileContent failed', e?.description || e);
-    if (loading && (await safeEdit(chatId, loading, t(lang, 'identify_failed')))) return true;
-    await safeSend(chatId, t(lang, 'identify_failed'));
+    await settleLoading(chatId, loading, t(lang, 'identify_failed'));
     return true;
   }
   let result;
@@ -321,8 +349,7 @@ export async function recognizeMessage({ chatId, lang, message, userId }) {
   } catch (e) {
     console.error('recognize failed', e?.code || e);
     const text = e.code === 'too_short' ? t(lang, 'file_too_big_20') : t(lang, 'identify_failed');
-    if (loading && (await safeEdit(chatId, loading, text))) return true;
-    await safeSend(chatId, text);
+    await settleLoading(chatId, loading, text);
     return true;
   }
   if (uniqueId) await store.saveRecognition(uniqueId, userId, result);
@@ -333,9 +360,7 @@ export async function recognizeMessage({ chatId, lang, message, userId }) {
 async function deliverRecognition(chatId, lang, result, userId, loading) {
   const recognized = result?.recognized;
   if (!recognized?.title) {
-    const text = t(lang, 'not_recognized');
-    if (loading && (await safeEdit(chatId, loading, text))) return true;
-    await safeSend(chatId, text);
+    await settleLoading(chatId, loading, t(lang, 'not_recognized'));
     return true;
   }
   const tracks = (result.tracks || []).filter((tr) => tr.title && tr.id);
@@ -365,9 +390,7 @@ export async function extractAudioFromLink({ chatId, lang, url, replyToMessageId
     audio = await server.extractAudio(url);
   } catch (e) {
     console.error('extract-audio failed', e?.code || e);
-    const text = t(lang, 'link_failed');
-    if (loading && (await safeEdit(chatId, loading, text))) return true;
-    await safeSend(chatId, text);
+    await settleLoading(chatId, loading, t(lang, 'link_failed'));
     return true;
   }
   try {
@@ -384,6 +407,213 @@ export async function extractAudioFromLink({ chatId, lang, url, replyToMessageId
     await safeSend(chatId, t(lang, 'link_failed'));
   }
   return true;
+}
+
+// ------------------------------------------------------------ link media posts
+
+function mimeForMedia(kind, ext) {
+  const e = String(ext || '').toLowerCase();
+  if (kind === 'photo') return e === 'png' ? 'image/png' : e === 'webp' ? 'image/webp' : 'image/jpeg';
+  if (kind === 'audio') return e === 'm4a' ? 'audio/mp4' : e === 'ogg' ? 'audio/ogg' : 'audio/mpeg';
+  if (e === 'webm') return 'video/webm';
+  if (e === 'gif') return 'image/gif';
+  return 'video/mp4';
+}
+
+function mediaGroupEntry(file, item, caption) {
+  const type = item.kind === 'photo' ? 'photo' : item.kind === 'animation' ? 'animation' : 'video';
+  const entry = { type, media: file };
+  if (item.kind === 'video') {
+    if (item.width) entry.width = item.width;
+    if (item.height) entry.height = item.height;
+    if (item.duration) entry.duration = item.duration;
+  }
+  if (caption) {
+    entry.caption = caption;
+    entry.parse_mode = 'HTML';
+  }
+  return entry;
+}
+
+// X / Threads / Instagram / TikTok / generic post link: rebuild the post
+// as a Telegram media group — photos as photos, GIFs as animations,
+// videos as videos (previously every carousel item went out as a photo
+// and GIFs failed outright), captions carried on the first item.
+export async function deliverLinkMedia({ chatId, lang, url, replyToMessageId = null }) {
+  const loading = await sendLoading(chatId, lang, replyToMessageId);
+  await chatAction(chatId, 'upload_photo');
+  let manifest;
+  try {
+    manifest = await server.extractMedia(url, 10);
+  } catch (e) {
+    console.warn('extract-media failed', e?.code || e);
+    const text = e.code === 'no_media' || e.code === 'unsupported'
+      ? t(lang, 'err_unsupported')
+      : t(lang, 'link_failed');
+    await settleLoading(chatId, loading, text);
+    return true;
+  }
+  const items = (manifest.items || []).filter((it) => it.stream_path && it.kind);
+  if (!items.length) {
+    await settleLoading(chatId, loading, t(lang, 'link_failed'));
+    return true;
+  }
+  const caption = manifest.title ? esc(shorten(manifest.title, 900)) : '';
+  try {
+    const files = [];
+    for (const item of items) {
+      const got = await server.fetchSignedBytes(item.stream_path);
+      files.push({
+        item,
+        input: new InputFile(got.bytes, got.name || item.name || `media.${got.ext}`, {
+          type: mimeForMedia(item.kind, got.ext),
+        }),
+      });
+    }
+    if (files.length === 1 && files[0].item.kind === 'audio') {
+      const f = files[0];
+      await api.sendAudio({
+        chat_id: chatId,
+        audio: f.input,
+        ...(replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {}),
+      });
+    } else if (files.length === 1) {
+      const f = files[0];
+      const cap = caption || undefined;
+      if (f.item.kind === 'photo') {
+        await api.sendPhoto({ chat_id: chatId, photo: f.input, caption: cap, parse_mode: cap ? 'HTML' : undefined });
+      } else if (f.item.kind === 'animation') {
+        await api.sendAnimation({ chat_id: chatId, animation: f.input, caption: cap, parse_mode: cap ? 'HTML' : undefined });
+      } else {
+        await api.sendVideo({
+          chat_id: chatId, video: f.input, caption: cap,
+          parse_mode: cap ? 'HTML' : undefined,
+          width: f.item.width || undefined, height: f.item.height || undefined,
+          duration: f.item.duration || undefined,
+        });
+      }
+    } else {
+      for (let i = 0; i < files.length; i += 10) {
+        const chunk = files.slice(i, i + 10);
+        await api.sendMediaGroup({
+          chat_id: chatId,
+          media: chunk.map((f, j) => mediaGroupEntry(f.input, f.item, i + j === 0 ? caption : '')),
+        });
+      }
+    }
+    await deleteMessageSafe(chatId, loading);
+  } catch (e) {
+    console.error('send media post failed', e?.description || e?.code || e);
+    await settleLoading(chatId, loading, t(lang, 'link_failed'));
+  }
+  return true;
+}
+
+// --------------------------------------------------------------- round video
+
+// Turn a user-sent video into a Telegram round video message. The heavy
+// lifting (crop/scale/trim) happens on the audio engine — this isolate
+// has no ffmpeg; we only move the bytes (≤20 MB getFile cap).
+export async function roundifyMessage({ chatId, lang, message }) {
+  const media = mediaFileOf(message);
+  if (!media || (media.kind !== 'video' && media.kind !== 'video_note' && media.kind !== 'document')) {
+    await safeSend(chatId, t(lang, 'round_not_video'));
+    return true;
+  }
+  const { file } = media;
+  if (file.file_size && file.file_size > GETFILE_MAX_BYTES) {
+    await safeSend(chatId, t(lang, 'file_too_big_20'));
+    return true;
+  }
+  const loading = await sendLoading(chatId, lang, message.message_id);
+  let bytes;
+  try {
+    bytes = await api.getFileContent(file.file_id);
+  } catch (e) {
+    console.error('getFileContent failed', e?.description || e);
+    await settleLoading(chatId, loading, t(lang, 'round_failed'));
+    return true;
+  }
+  await chatAction(chatId, 'upload_video');
+  let out;
+  try {
+    out = await server.roundifyBytes(bytes, 'incoming.mp4', file.mime_type || undefined);
+  } catch (e) {
+    console.error('roundify failed', e?.code || e);
+    const text = e.code === 'not_video' ? t(lang, 'round_not_video') : t(lang, 'round_failed');
+    await settleLoading(chatId, loading, text);
+    return true;
+  }
+  try {
+    await api.sendVideoNote({
+      chat_id: chatId,
+      video: new InputFile(out.bytes, 'round.mp4', { type: 'video/mp4' }),
+      duration: out.duration || undefined,
+      length: out.width || undefined,
+      reply_parameters: { message_id: message.message_id },
+    });
+    await deleteMessageSafe(chatId, loading);
+  } catch (e) {
+    console.error('sendVideoNote failed', e?.description || e);
+    await settleLoading(chatId, loading, t(lang, 'round_failed'));
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ playlist
+
+export async function startPlaylist({ chatId, lang, url, userId, replyToMessageId = null }) {
+  const loading = await sendLoading(chatId, lang, replyToMessageId);
+  await chatAction(chatId, 'typing');
+  let pl;
+  try {
+    pl = await server.playlist(url, 30);
+  } catch (e) {
+    console.warn('playlist failed', e?.code || e);
+    await settleLoading(chatId, loading, t(lang, 'playlist_failed'));
+    return null;
+  }
+  const tracks = (pl.tracks || []).filter((tr) => tr.title && tr.id);
+  if (userId) {
+    await store.addHistory(userId, chatId, pl.title || url);
+    await store.bumpUserStat(userId, 'searches');
+  }
+  for (const tr of tracks) {
+    await store.cacheSet(`track:${trackSourceKey(tr)}`, tr, 7 * 86400);
+  }
+  const header = t(lang, 'playlist_header', { title: esc(shorten(pl.title || url, 60)) });
+  return deliverResults({
+    chatId, lang, tracks, header, query: url, userId,
+    loadingMessageId: loading,
+    emptyText: t(lang, 'playlist_failed'),
+    downloadAll: true,
+  });
+}
+
+const PLAYLIST_SEND_CAP = 25;
+
+export async function downloadSessionTracks({ chatId, lang, sessionId, userId }) {
+  const session = await store.getSession(sessionId).catch(() => null);
+  const all = session?.tracksJson || [];
+  if (!all.length) return 0;
+  const total = Math.min(all.length, PLAYLIST_SEND_CAP);
+  const status = await safeSend(
+    chatId,
+    t(lang, 'playlist_progress', { done: 0, total }),
+  );
+  const statusId = status?.message_id || null;
+  let sent = 0;
+  for (let i = 0; i < total; i++) {
+    const res = await playTrack({ chatId, lang, track: all[i], userId, keyboard: false });
+    if (res) sent++;
+    if (statusId) {
+      await safeEdit(chatId, statusId, t(lang, 'playlist_progress', { done: i + 1, total }));
+    }
+  }
+  const done = t(lang, 'playlist_done', { sent, total: all.length });
+  if (statusId) await safeEdit(chatId, statusId, done);
+  else await safeSend(chatId, done);
+  return sent;
 }
 
 export { isPrivateChat };

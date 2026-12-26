@@ -19,6 +19,20 @@ users, favorites/history, the file_id cache, and inline mode.
 - No `setTimeout` in this runtime: delayed work is `tasks.enqueue`
   (see tasks/cleanup.js + the schedule in tgcloud.jsonc).
 - Every DB call is awaited; project imports end in `.js`.
+- Links route by `linkKind()` (lib/text.js): playlist URL → hint to use
+  `/playlist`; music URL → audio extraction; anything else (X, Threads,
+  Instagram, TikTok…) → media-post manifest rebuilt as an album —
+  photos/GIFs/videos keep their kinds (`lib/flow.js#deliverLinkMedia`).
+- `/round` (reply to a video, or caption command) converts via the
+  engine's `/roundify`; `/playlist` via `/playlist` (+ Download-all
+  button `pldl:<sessionId>`).
+- Bot profile (name, localized descriptions + commands) is applied by
+  `lib/botsetup.js` from `lib/profile-data.js` — bump
+  `BOT_PROFILE_VERSION` after text changes; the first admin message
+  auto-applies it. Five languages: uz/ru/en/tr/tg.
+- Groups: `shouldHandleMessage` gate — plain chatter is ignored with
+  zero DB writes/messages. Loading placeholders are always settled via
+  `flow.settleLoading` (edit or delete — never duplicated).
 - Local gates before push: `npm run check && npm test`, then
   `npx tgcloud status`. Deploy = `npx tgcloud push` + (after schema
   changes) `npx tgcloud migrate`.

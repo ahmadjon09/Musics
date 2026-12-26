@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   audioKeyboard,
   clampPage,
+  languageKeyboard,
   pageCount,
   parseCallback,
   resultsKeyboard,
@@ -47,10 +48,36 @@ test('parseCallback covers every button format', () => {
   assert.deepEqual(parseCallback('dl:7:3'), { action: 'play', sessionId: 7, index: 3 });
   assert.deepEqual(parseCallback('pg:7:2'), { action: 'page', sessionId: 7, page: 2 });
   assert.deepEqual(parseCallback('lang:uz'), { action: 'lang', lang: 'uz' });
+  assert.deepEqual(parseCallback('lang:tr'), { action: 'lang', lang: 'tr' });
+  assert.deepEqual(parseCallback('lang:tg'), { action: 'lang', lang: 'tg' });
+  assert.deepEqual(parseCallback('lang:de'), { action: 'unknown', raw: 'lang:de' });
+  assert.deepEqual(parseCallback('pldl:42'), { action: 'playlist_download', sessionId: 42 });
+  assert.deepEqual(parseCallback('adm:stats'), { action: 'adm_stats' });
+  assert.deepEqual(parseCallback('adm:prune'), { action: 'adm_prune' });
+  assert.deepEqual(parseCallback('adm:setup'), { action: 'adm_setup' });
+  assert.deepEqual(parseCallback('adm:space'), { action: 'adm_space' });
   assert.deepEqual(parseCallback('langmenu'), { action: 'langmenu' });
   assert.deepEqual(parseCallback('help:search'), { action: 'help', section: 'search' });
   assert.deepEqual(parseCallback('lyr:soundcloud:sg_9'), { action: 'lyr', sourceKey: 'soundcloud:sg_9' });
   assert.deepEqual(parseCallback('hq:5'), { action: 'history', id: 5 });
   assert.deepEqual(parseCallback('adm:maint'), { action: 'adm_maint' });
   assert.deepEqual(parseCallback('garbage'), { action: 'unknown', raw: 'garbage' });
+});
+
+test('playlist download-all button in results keyboard', () => {
+  const kb = resultsKeyboard('en', 7, tracks(3), 1, { downloadAll: true });
+  const flat = kb.inline_keyboard.flat();
+  assert.ok(flat.some((b) => b.callback_data === 'pldl:7'));
+  assert.match(flat.find((b) => b.callback_data === 'pldl:7').text, /Download all \(3\)/);
+  const plain = resultsKeyboard('en', 7, tracks(3), 1);
+  assert.ok(!plain.inline_keyboard.flat().some((b) => b.callback_data === 'pldl:7'));
+});
+
+test('language keyboard covers five languages', () => {
+  const kb = languageKeyboard('uz', 'tg');
+  const flat = kb.inline_keyboard.flat();
+  assert.equal(flat.length, 5);
+  assert.ok(flat.some((b) => b.callback_data === 'lang:tr'));
+  assert.ok(flat.some((b) => b.callback_data === 'lang:tg'));
+  assert.ok(flat.some((b) => b.text.startsWith('✓')));
 });

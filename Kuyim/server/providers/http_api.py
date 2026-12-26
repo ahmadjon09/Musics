@@ -9,6 +9,10 @@
     POST /api/v1/lyrics          {artist, title, query}        Bearer
     POST /api/v1/related         {track}                       Bearer
     POST /api/v1/extract-audio   {url, max_bytes}              Bearer -> audio bytes
+    POST /api/v1/extract-media   {url, max_items}              Bearer -> manifest
+    GET  /api/v1/media/{token}?exp=&sig=                       HMAC-signed bytes
+    POST /api/v1/playlist        {url, limit}                  Bearer -> tracks
+    POST /api/v1/roundify        multipart file                Bearer -> mp4 bytes
 
 Auth: Bearer KUYIM_API_TOKEN. If the token is not configured the API
 answers 503 (except health) — a public Space must not become an open
@@ -43,11 +47,21 @@ from .cache_mem import CACHE
 from .lyrics import fetch_lyrics
 from .tracks import mark_unavailable, public_track, rehydrate
 from . import ytdlp_client
+from . import media_post
+from .playlist import expand_playlist
+from .roundify import round_video_bytes
 
 log = logging.getLogger("kuyim.api")
 
 _SID_TTL = 7 * 24 * 60 * 60
 _MIME = {"mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg"}
+_MEDIA_MIME = {
+    **_MIME,
+    "mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm",
+    "m4v": "video/mp4", "mkv": "video/x-matroska",
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+    "webp": "image/webp", "gif": "image/gif", "avif": "image/avif",
+}
 
 
 def _error(status, code, message):
@@ -140,6 +154,21 @@ class DefaultServices:
 
     def rehydrate(self, track):
         return rehydrate(track, sc_mod)
+
+    def extract_media_manifest(self, url, max_items=10):
+        return media_post.extract_manifest(url, max_items=max_items)
+
+    def media_bytes(self, token):
+        item = media_post.MEDIA_STORE.get(token)
+        if item is None:
+            raise KeyError(token)
+        return media_post.fetch_item_bytes(item)
+
+    def playlist(self, url, limit):
+        return expand_playlist(url, limit)
+
+    def roundify(self, data):
+        return round_video_bytes(data)
 
 
 def _audio_response(data, ext, name, track_id=""):
@@ -386,6 +415,128 @@ def make_app(services=None):
             return _error(502, "extract_failed", "Could not extract audio from this link")
         return _audio_response(data, ext, f"audio.{ext}", "")
 
+    async def extract_media(request):
+        denied = _check_auth(request)
+        if denied:
+            return denied
+        try:
+            payload = await request.json()
+            url = str(payload.get("url") or "").strip()
+            max_items = int(payload.get("max_items") or 10)
+        except Exception:
+            return _error(400, "bad_request", "expected JSON {url, max_items}")
+        if not url.startswith(("http://", "https://")):
+            return _error(400, "bad_request", "url is required")
+        max_items = max(1, min(10, max_items))
+        try:
+            manifest = svc.extract_media_manifest(url, max_items=max_items)
+        except ValueError as e:
+            return _error(422, "no_media", str(e) or "no media found at this link")
+        except Exception as e:
+            log.warning("extract-media failed (%s)", type(e).__name__)
+            return _error(502, "media_failed", "Could not read this link")
+        exp = int(time.time()) + 3600
+        items = []
+        for item in manifest.get("items") or []:
+            token = media_post.MEDIA_STORE.register(item)
+            public = {
+                "kind": item.get("kind"),
+                "ext": item.get("ext"),
+                "name": item.get("name"),
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "duration": item.get("duration"),
+                "filesize": item.get("filesize"),
+            }
+            if config.KUYIM_API_TOKEN:
+                public["stream_path"] = (
+                    f"/api/v1/media/{token}?exp={exp}&sig={sign_sid(token, exp)}")
+            items.append(public)
+        return JSONResponse({"title": manifest.get("title") or "", "items": items})
+
+    async def media_stream(request):
+        token = request.path_params["token"]
+        if not verify_signed(token, request.query_params.get("exp"),
+                              request.query_params.get("sig")):
+            denied = _check_auth(request)
+            if denied:
+                return denied
+        try:
+            data, ext, name = svc.media_bytes(token)
+        except KeyError:
+            return _error(404, "media_expired", "media registration expired")
+        except Exception as e:
+            log.warning("media bytes failed (%s)", type(e).__name__)
+            return _error(502, "media_failed", "Could not fetch this media")
+        return Response(
+            content=data,
+            media_type=_MEDIA_MIME.get(ext, "application/octet-stream"),
+            headers={
+                "X-Kuyim-File-Name": quote(name or f"media.{ext}", safe=""),
+                "X-Kuyim-Ext": ext,
+                "Content-Disposition": f'inline; filename="{name or "media." + ext}"',
+            },
+        )
+
+    async def playlist(request):
+        denied = _check_auth(request)
+        if denied:
+            return denied
+        try:
+            payload = await request.json()
+            url = str(payload.get("url") or "").strip()
+            limit = int(payload.get("limit") or 30)
+        except Exception:
+            return _error(400, "bad_request", "expected JSON {url, limit}")
+        if not url.startswith(("http://", "https://")):
+            return _error(400, "bad_request", "url is required")
+        limit = max(1, min(50, limit))
+        try:
+            title, tracks = svc.playlist(url, limit)
+        except ValueError as e:
+            return _error(422, "no_tracks", str(e) or "no playable tracks found")
+        except Exception as e:
+            log.warning("playlist failed (%s)", type(e).__name__)
+            return _error(502, "playlist_failed", "Could not read this playlist")
+        return JSONResponse({
+            "title": title,
+            "tracks": [STORE.public_with_sid(t) for t in tracks],
+        })
+
+    async def roundify(request):
+        denied = _check_auth(request)
+        if denied:
+            return denied
+        data = None
+        try:
+            form = await request.form()
+            upload = form.get("file")
+            if upload is not None:
+                data = await upload.read()
+        except Exception as e:
+            log.warning("roundify input failed (%s)", type(e).__name__)
+            return _error(400, "bad_request", "send multipart file=@video")
+        if not data:
+            return _error(400, "bad_request", "no file bytes received")
+        try:
+            out, info = svc.roundify(data)
+        except ValueError as e:
+            return _error(422, "not_video", str(e) or "not a video file")
+        except Exception as e:
+            log.warning("roundify failed (%s)", type(e).__name__)
+            return _error(502, "roundify_failed", "Could not convert this video")
+        return Response(
+            content=out,
+            media_type="video/mp4",
+            headers={
+                "X-Kuyim-Duration": str(info.get("duration") or 0),
+                "X-Kuyim-Width": str(info.get("width") or 0),
+                "X-Kuyim-Height": str(info.get("height") or 0),
+                "Content-Disposition": 'inline; filename="round.mp4"',
+            },
+        )
+
+
     # Mounted by app.py under "/api" on the Gradio app, so the public
     # paths are /api/v1/... (see module docstring).
     routes = [
@@ -399,6 +550,10 @@ def make_app(services=None):
         Route("/v1/related", related, methods=["POST"]),
         Route("/v1/tracks/by-id", track_by_id, methods=["POST"]),
         Route("/v1/extract-audio", extract_audio, methods=["POST"]),
+        Route("/v1/extract-media", extract_media, methods=["POST"]),
+        Route("/v1/media/{token}", media_stream, methods=["GET"]),
+        Route("/v1/playlist", playlist, methods=["POST"]),
+        Route("/v1/roundify", roundify, methods=["POST"]),
     ]
     return Starlette(routes=routes)
 

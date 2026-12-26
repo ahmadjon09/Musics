@@ -31,9 +31,13 @@ with two independent deployables:
   `providers/core_bridge.py` (+ `ranking.py`) so the Space keeps working
   with no binary present.
 
-The legacy code at the repository root is untouched. Nothing in Kuyim
-imports it at runtime (the bot's i18n strings were generated from it —
-see `bot/scripts/gen-texts.py`).
+**Update (2026-12): the legacy root files have been deleted from the
+repository** (`app.py`, `db.py`, media scrapers, `miniapp/`, root
+`tests/`, old `deploy.yml`). Their knowledge was ported first: the i18n
+strings now live in `bot/scripts/texts-source.json` (regenerate with
+`bot/scripts/gen-texts.py`), the X/Instagram extraction tricks in
+`server/providers/media_post.py`. The old bot itself is replaced by the
+tiny redirector in `redirect-bot/` (§4).
 
 ---
 
@@ -47,7 +51,7 @@ see `bot/scripts/gen-texts.py`).
 | `youtube_egress.py` (WARP/usque) | Kept, trimmed into `providers/egress.py`, still opt-in (`WARP_ENABLED=1`). |
 | `i18n.py` (uz/ru/en) | Strings generated into `bot/tgcloud/lib/texts-data.js` (86 keys, verified complete); bot-only keys added in `lib/text.js`. |
 | `miniapp/` (Starlette Web App + admin panel) | **Not ported as a frontend.** tgcloud serves Mini Apps from a static build; `bot/tgcloud/endpoints/` (`search`, `library`, `stream`) provides the verified-initData backend a frontend can call. The admin panel is now `/admin` chat commands. |
-| `cobalt-space/`, gallery-dl FB photos, X/IG/Pinterest media downloaders | **Dropped.** Out of the engine's contract (search/recognize/stream). Links still work generically: any yt-dlp URL → `/extract-audio`. Re-adding a source is one provider module (see §7). |
+| `cobalt-space/`, gallery-dl FB photos, X/IG/Pinterest media downloaders | Cobalt is gone; X is served by yt-dlp + FxTwitter/photo fallbacks, Instagram/Threads by yt-dlp (+page-JSON fallback) — all inside `media_post.py`. Generic links still work via `/extract-media` (posts) or `/extract-audio` (music). The old carousel bug (everything sent as photo, GIFs failing) is fixed by kind classification. |
 | `status.py`, polling threads, `TELEGRAM_API_URL` proxy juggling | Gone with telebot. Serverless has no polling, no webhook to babysit, and `api.getFileContent` resolves files platform-side. |
 
 Bottlenecks the rewrite removes:
@@ -139,6 +143,9 @@ wiki, bgutil README) in December 2026:
    git push <your-space-remote> kuyim-space:main
    ```
    (or sync the folder any other way; `app.py` must sit at the root).
+   The `deploy-server-hf.yml` workflow (§5) does exactly this subtree
+   push on every `Kuyim/server/**` change once `HF_TOKEN` +
+   `HF_SPACE_ID` are configured — prefer it over manual pushes.
 2. Space **Secrets** (Settings → Variables and secrets):
    | Secret | Required | Notes |
    |---|---|---|
@@ -174,6 +181,10 @@ API (all Bearer except health; errors are `{error, message}`):
 | `POST /api/v1/lyrics` | `{artist, title, query}` | `{found:[text,artist,title]\|null}` |
 | `POST /api/v1/related` | `{track, limit}` | `{tracks}` |
 | `POST /api/v1/extract-audio` | `{url, max_bytes}` | audio bytes from any yt-dlp URL |
+| `POST /api/v1/extract-media` | `{url, max_items<=10}` | post manifest: `{title, items:[{kind, ext, stream_path,…}]}` (photo/animation/video/audio, carousel-aware) |
+| `GET /api/v1/media/{token}?exp=&sig=` | — | item bytes (≤29 MB; oversized video transcoded) |
+| `POST /api/v1/playlist` | `{url, limit<=50}` | `{title, tracks}` from a YouTube playlist / SoundCloud set |
+| `POST /api/v1/roundify` | multipart `file=@video` | square ≤512px, ≤60s MP4 for Telegram `video_note` |
 
 Public tracks never contain provider secrets (no transcodings/auth);
 full tracks stay server-side under `sid` (7-day in-memory registry —
@@ -213,6 +224,17 @@ KuyimUZbot` layout): modules live under `tgcloud/` exactly as the CLI
 root. There is intentionally **no `node_modules` in the deployed
 bundle** — the CLI package is a devDependency used only locally/CI.
 
+### 4.1 Retire the old bot (redirector)
+
+`Kuyim/redirect-bot/` is a ~120-line polling bot. Deploy its contents
+into the **old bot's Space**, replacing the legacy files, and set that
+Space's secret `BOT_TOKEN` to the old bot's token. After that the old
+bot answers every message with “👋 Biz ko‘chdik / Мы переехали / We
+moved” (by the sender's language) and a button to @KuyimUZbot — it no
+longer searches, downloads or logs anything. Or use the
+`deploy-server-hf.yml` workflow with target `redirect`
+(needs `HF_OLD_SPACE_ID`).
+
 ## 5. CI/CD (GitHub Actions)
 
 - **`.github/workflows/deploy-tgcloud.yml`** — on push to `main`
@@ -229,8 +251,14 @@ bundle** — the CLI package is a devDependency used only locally/CI.
   musl binary artifact on `rust_core/` changes.
 - **`.github/workflows/server-ci.yml`** — server pytest suite (light
   deps, no torch/Gradio) on `Kuyim/server/**` changes.
-- Legacy `.github/workflows/deploy.yml` (root `main` → old Space) is
-  unchanged and now only matters if you still run the old bot.
+- **`.github/workflows/deploy-server-hf.yml`** — on push to `main`
+  touching `Kuyim/server/**`, subtree-splits `Kuyim/server/` and
+  force-pushes it to the engine Space; manual dispatch target
+  `redirect` deploys `Kuyim/redirect-bot/` to the old bot's Space.
+  Required: secret `HF_TOKEN` (write token), variables
+  `HF_SPACE_ID` (e.g. `ahmadjon09/kuyim`), `HF_OLD_SPACE_ID`.
+- The legacy `.github/workflows/deploy.yml` was deleted together with
+  the legacy files it deployed.
 
 Data note: the tgcloud database starts empty — legacy SQLite/Postgres
 caches (including Telegram `file_id`s) are **not** migrated. Users'
@@ -245,14 +273,29 @@ once and then reuses `file_id` from `trackFiles`.
 | text = search, `/search`, numbered results + pagination | same; sessions in DB (survive across isolates/restarts) |
 | tap number → download → send audio, lyrics/similar/share buttons | same (`dl:/pg:/lyr:/sim:` callbacks); first play streams bytes, later plays resend cached `file_id` |
 | audio/voice/video → Shazam → search candidates | same flow via engine; `recognitions` cache by `file_unique_id` |
-| link → cobalt/yt-dlp media download | link → engine `/extract-audio` (audio). No photo/carousel forwarding — by design (§1) |
+| link → cobalt/yt-dlp media download | music links → `/extract-audio`; X/Threads/Instagram/TikTok/etc. → `/extract-media` manifest rebuilt as a media album (photos→photo, GIFs→animation, videos→video, mixed carousels preserved) |
 | inline mode with storage-chat uploads | inline `audio_url` = signed engine URL; `chosen_inline_result` records plays/history |
-| `/lang`, `/help` sections, `/lyrics` | same (+ `/favorites`, `/history`, `/stats`, `/ping`, admin `/admin` + `/setspace` in private) |
-| Mini App + admin panel web UI | Mini App *endpoints* (`search/library/stream`); admin via chat commands. A static frontend can be added later under the tgcloud static config without touching handlers |
+| `/lang`, `/help` sections, `/lyrics` | same (+ `/favorites`, `/history`, `/stats`, `/ping`, `/playlist`, `/round`, admin `/admin` + `/setspace` + `/setupbot`) |
+| Mini App + admin panel web UI | Mini App *endpoints* (`search/library/stream`); admin panel in chat (stats refresh, maintenance toggle, cache clear, prune, bot-profile setup, engine URL). A static frontend can be added later under the tgcloud static config without touching handlers |
+| (new) video → round video | reply `/round` to any video (or send a video with caption `/round`): engine crops/scales/trims it to a Telegram `video_note` and the bot sends it back |
+| (new) YouTube playlist | `/playlist <link>` expands the playlist into the normal results list with a “Download all” button (sends up to 25 audios); a bare playlist link gets a one-line hint instead of a wrong single-track download |
+| languages | **5**: uz · ru · en · **tr · tg** (`detectLang` maps `tg`/`tr` language codes; picker and profile texts cover all five) |
+| group chats | noise gate: only commands, media, links, replies to the bot and @mentions are handled — plain chatter is ignored silently |
+| bot profile | self-configuring: on the first admin message (and on `/setupbot`) the bot sets its name, per-language descriptions and localized command lists via the Bot API (`lib/botsetup.js`, versioned in settings) |
+| old bot | replaced by `redirect-bot/` (§4): the old token now only answers “we moved” + a button to @KuyimUZbot |
 
-Commands: `/start /help /lang /search /lyrics /favorites /history
-/stats /ping /admin /setspace`. Maintenance mode (`settings.maintenance`,
-admin toggle) blocks non-admins except `/start`+`/help`.
+Commands: `/start /help /lang /search /playlist /round /lyrics
+/favorites /history /stats /ping /admin /setupbot /setspace`.
+Maintenance mode (`settings.maintenance`, admin toggle) blocks
+non-admins except `/start`+`/help`.
+
+Admin fixes worth knowing: `ensureUser` now merges with the stored row
+— `isAdmin = config ADMIN_IDS OR already-admin-in-DB`. Previously a
+missing `ADMIN_IDS` in config overwrote DB admins to `false` on every
+message, which broke every admin command. Set the `ADMIN_IDS` variable
+(and/or keep the Space/bot env in sync) and use the panel buttons;
+`/setupbot` re-applies names/descriptions/commands after text changes
+(bump `BOT_PROFILE_VERSION` in `lib/profile-data.js` when they change).
 
 ## 7. Extending
 
@@ -268,8 +311,11 @@ changes — the bot only ever sees public tracks.
 **New bot command** — add a `case` in `handlers/message.js` (parse via
 `parseCommand`), buttons via `lib/keyboards.js` + a `parseCallback`
 format + a `case` in `handlers/callback_query.js`. Bot-only strings go
-in `EXTRA_TEXTS` (`lib/text.js`); legacy strings regenerate with
-`python3 Kuyim/bot/scripts/gen-texts.py` from the repo root. DB access
+in `EXTRA_TEXTS` (`lib/text.js`, all five languages); the 86 shared
+keys regenerate from `bot/scripts/texts-source.json` with
+`python3 Kuyim/bot/scripts/gen-texts.py`. Bot-profile strings live
+with the command descriptions in `lib/text.js` (`cmd_*` keys) applied
+by `lib/botsetup.js`. DB access
 only through `lib/store.js`; engine access only through
 `lib/server.js`. A new table = `schema.js` export → push schema →
 migrate.
@@ -284,13 +330,13 @@ in `tgcloud.jsonc` (UTC). No timers exist in the runtime.
 # server (light deps; no torch/gradio/shazamio needed)
 cd Kuyim/server && pip install pytest requests "yt-dlp[default,curl-cffi]" \
   starlette httpx python-multipart pillow mutagen
-python -m pytest tests/ -q            # 30 tests: vectors, api, tracks, options
+python -m pytest tests/ -q            # 51 tests: vectors, api, tracks, options, media/roundify/playlist
 
 # rust core (shared vectors must pass here AND in Python)
 cd rust_core && cargo test
 
 # bot
-cd Kuyim/bot && npm ci && npm run check && npm test   # 13 tests
+cd Kuyim/bot && npm ci && npm run check && npm test   # 19 tests: i18n (5 langs), keyboards, bot profile data
 
 # end-to-end smoke (no Telegram needed for the engine)
 curl -H "Authorization: Bearer $KUYIM_API_TOKEN" \
@@ -303,6 +349,13 @@ curl -H "Authorization: Bearer $KUYIM_API_TOKEN" \
   video→audio extraction and recognition decoding happen on the
   engine. The bot's side is classification, the 20 MB `getFile` cap,
   and rendering — see `lib/flow.js`.
+- **X/Threads/Instagram extraction is best-effort.** Public X posts work
+  via yt-dlp or the FxTwitter API; Instagram/Threads often require
+  login cookies (`YTDLP_COOKIE_FILE` with an Instagram session) — the
+  bot then shows the “needs login” style error instead of a broken
+  file. GIFs attached to X tweets sometimes arrive as plain MP4
+  “videos” (the source site itself converts them); the FxTwitter layer
+  labels true GIFs as animations.
 - **30 MB fetch cap** (tgcloud) vs 50 MB Telegram upload: tracks over
   budget are transcoded down the bitrate ladder (≤28 MB target)
   instead of failing; bitrate planning lives in the Rust core.

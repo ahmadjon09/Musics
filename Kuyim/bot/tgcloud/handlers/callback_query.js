@@ -3,7 +3,9 @@
 // language picker, help sections, history re-run, admin actions.
 
 import { api } from 'sdk';
+import * as botsetup from '../lib/botsetup.js';
 import * as flow from '../lib/flow.js';
+import * as server from '../lib/server.js';
 import * as store from '../lib/store.js';
 import {
   adminKeyboard,
@@ -14,6 +16,18 @@ import {
   resultsKeyboard,
 } from '../lib/keyboards.js';
 import { esc, t } from '../lib/text.js';
+
+async function panelText(lang) {
+  const maint = await store.maintenanceOn();
+  const space = (await server.spaceUrl().catch(() => '')) || '—';
+  return t(lang, 'admin_panel', {
+    state: maint ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off'),
+    users: await store.countUsers(),
+    cache: await store.countCache(),
+    space: esc(space),
+    profile: await botsetup.botProfileVersion(),
+  });
+}
 
 async function answer(id, text) {
   try {
@@ -141,16 +155,48 @@ export default async function (call) {
       return;
     }
 
+    case 'playlist_download': {
+      await answer(call.id, t(lang, 'loading'));
+      await flow.downloadSessionTracks({ chatId, lang, sessionId: parsed.sessionId, userId: user.id });
+      return;
+    }
+
+    case 'adm_stats': {
+      if (!admin) { await answer(call.id, t(lang, 'admin_only')); return; }
+      await answer(call.id);
+      await flow.safeEdit(chatId, messageId, await panelText(lang), { reply_markup: adminKeyboard(lang) });
+      return;
+    }
+
     case 'adm_maint': {
       if (!admin) { await answer(call.id, t(lang, 'admin_only')); return; }
       const next = !(await store.maintenanceOn());
       await store.setSetting('maintenance', next ? '1' : '0');
       await answer(call.id, `${next ? '🛠' : '✅'} ${next ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off')}`);
-      await flow.safeEdit(chatId, messageId, t(lang, 'admin_panel', {
-        state: next ? t(lang, 'maintenance_state_on') : t(lang, 'maintenance_state_off'),
-        users: await store.countUsers(),
-        cache: await store.countCache(),
-      }), { reply_markup: adminKeyboard(lang) });
+      await flow.safeEdit(chatId, messageId, await panelText(lang), { reply_markup: adminKeyboard(lang) });
+      return;
+    }
+
+    case 'adm_prune': {
+      if (!admin) { await answer(call.id, t(lang, 'admin_only')); return; }
+      await store.pruneExpired();
+      await answer(call.id, t(lang, 'prune_done'));
+      await flow.safeEdit(chatId, messageId, await panelText(lang), { reply_markup: adminKeyboard(lang) });
+      return;
+    }
+
+    case 'adm_setup': {
+      if (!admin) { await answer(call.id, t(lang, 'admin_only')); return; }
+      const ok = await botsetup.ensureBotProfile(true);
+      await answer(call.id, t(lang, ok ? 'setup_done' : 'setup_failed'));
+      await flow.safeEdit(chatId, messageId, await panelText(lang), { reply_markup: adminKeyboard(lang) });
+      return;
+    }
+
+    case 'adm_space': {
+      if (!admin) { await answer(call.id, t(lang, 'admin_only')); return; }
+      const url = (await server.spaceUrl().catch(() => '')) || '—';
+      await answer(call.id, esc(url).slice(0, 190));
       return;
     }
 

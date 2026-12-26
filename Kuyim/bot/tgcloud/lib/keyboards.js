@@ -9,7 +9,8 @@
 //   hq:<historyId>                re-run a history search
 //   lang:<code> | langmenu        language picker
 //   help:<section|back>           help sections
-//   adm:maint | adm:clear         admin actions
+//   adm:maint|adm:clear|adm:stats|adm:prune|adm:setup|adm:space
+//   pldl:<sessionId>              playlist: download all tracks
 //   noop
 
 import { LANGS, t } from './text.js';
@@ -29,7 +30,7 @@ function btn(text, callbackData) {
   return { text, callback_data: callbackData };
 }
 
-export function resultsKeyboard(lang, sessionId, tracks, page) {
+export function resultsKeyboard(lang, sessionId, tracks, page, { downloadAll = false } = {}) {
   const totalPages = pageCount(tracks.length);
   const current = clampPage(page, tracks.length);
   const start = (current - 1) * TRACKS_PER_PAGE;
@@ -46,7 +47,9 @@ export function resultsKeyboard(lang, sessionId, tracks, page) {
     if (current < totalPages) nav.push(btn('›', `pg:${sessionId}:${current + 1}`));
     rows.push(nav);
   }
-  void lang;
+  if (downloadAll && tracks.length > 1) {
+    rows.push([btn(t(lang, 'playlist_download_all', { n: tracks.length }), `pldl:${sessionId}`)]);
+  }
   return { inline_keyboard: rows };
 }
 
@@ -75,14 +78,14 @@ export function audioKeyboard(
 }
 
 export function languageKeyboard(lang, selected) {
-  return {
-    inline_keyboard: [
-      Object.entries(LANGS).map(([code, name]) =>
-        btn(`${code === selected ? '✓ ' : ''}${name}`, `lang:${code}`),
-      ),
-    ],
-  };
   void lang;
+  const entries = Object.entries(LANGS);
+  const rows = [];
+  for (let i = 0; i < entries.length; i += 2) {
+    rows.push(entries.slice(i, i + 2).map(([code, name]) =>
+      btn(`${code === selected ? '✓ ' : ''}${name}`, `lang:${code}`)));
+  }
+  return { inline_keyboard: rows };
 }
 
 export function helpKeyboard(lang) {
@@ -133,8 +136,12 @@ export function historyKeyboard(lang, rows) {
 export function adminKeyboard(lang) {
   return {
     inline_keyboard: [
-      [btn(t(lang, 'admin_maintenance', {}), 'adm:maint')],
-      [btn(t(lang, 'admin_clear_cache', {}), 'adm:clear')],
+      [btn(t(lang, 'admin_btn_stats'), 'adm:stats')],
+      [btn(t(lang, 'admin_maintenance'), 'adm:maint')],
+      [btn(t(lang, 'admin_clear_cache'), 'adm:clear')],
+      [btn(t(lang, 'admin_btn_prune'), 'adm:prune')],
+      [btn(t(lang, 'admin_btn_setup'), 'adm:setup')],
+      [btn(t(lang, 'admin_btn_space'), 'adm:space')],
     ],
   };
 }
@@ -146,13 +153,18 @@ export function parseCallback(data) {
   let m;
   if ((m = s.match(/^dl:(\d+):(\d+)$/))) return { action: 'play', sessionId: Number(m[1]), index: Number(m[2]) };
   if ((m = s.match(/^pg:(\d+):(\d+)$/))) return { action: 'page', sessionId: Number(m[1]), page: Number(m[2]) };
-  if ((m = s.match(/^lang:(uz|ru|en)$/))) return { action: 'lang', lang: m[1] };
+  if ((m = s.match(/^lang:([a-z]{2})$/)) && m[1] in LANGS) return { action: 'lang', lang: m[1] };
   if ((m = s.match(/^help:([a-z]+)$/))) return { action: 'help', section: m[1] };
   if ((m = s.match(/^(lyr|sim|fav):(.+)$/))) {
     return { action: m[1], sourceKey: m[2] };
   }
   if ((m = s.match(/^hq:(\d+)$/))) return { action: 'history', id: Number(m[1]) };
+  if ((m = s.match(/^pldl:(\d+)$/))) return { action: 'playlist_download', sessionId: Number(m[1]) };
   if (s === 'adm:maint') return { action: 'adm_maint' };
   if (s === 'adm:clear') return { action: 'adm_clear' };
+  if (s === 'adm:stats') return { action: 'adm_stats' };
+  if (s === 'adm:prune') return { action: 'adm_prune' };
+  if (s === 'adm:setup') return { action: 'adm_setup' };
+  if (s === 'adm:space') return { action: 'adm_space' };
   return { action: 'unknown', raw: s };
 }

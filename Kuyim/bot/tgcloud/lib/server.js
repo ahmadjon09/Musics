@@ -182,3 +182,65 @@ export async function absoluteStreamUrl(track) {
   if (!base || !track?.stream_path) return null;
   return `${base}${track.stream_path}`;
 }
+
+// ----------------------------------------------------- playlist / media posts
+
+export async function playlist(url, limit = 30) {
+  const body = await jsonRequest('/api/v1/playlist', { url, limit });
+  return { title: body.title || '', tracks: body.tracks || [] };
+}
+
+export async function extractMedia(url, maxItems = 10) {
+  const body = await jsonRequest('/api/v1/extract-media', { url, max_items: maxItems });
+  return { title: body.title || '', items: body.items || [] };
+}
+
+// GET a signed /api/v1/media/<token> URL (no bearer needed; the HMAC in
+// the path authenticates it — same pattern as inline audio URLs).
+export async function fetchSignedBytes(streamPath) {
+  const base = await requireBase();
+  let res;
+  try {
+    res = await fetch(`${base}${streamPath}`);
+  } catch (e) {
+    throw new ServerError('unreachable', `Audio engine unreachable: ${e.message}`);
+  }
+  if (!res.ok) {
+    const { code, message } = await readError(res);
+    throw new ServerError(code, message, res.status);
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const ext = res.headers.get('x-kuyim-ext') || 'bin';
+  const nameHeader = res.headers.get('x-kuyim-file-name') || '';
+  let name = '';
+  try { name = decodeURIComponent(nameHeader); } catch { name = nameHeader; }
+  return { bytes, ext, name: name || `media.${ext}` };
+}
+
+// ------------------------------------------------------------ round videos
+
+export async function roundifyBytes(bytes, filename, mimeType) {
+  const base = await requireBase();
+  const form = new FormData();
+  form.append('file', new InputFile(bytes, filename || 'video.mp4', mimeType ? { type: mimeType } : undefined));
+  let res;
+  try {
+    res = await fetch(`${base}/api/v1/roundify`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: form,
+    });
+  } catch (e) {
+    throw new ServerError('unreachable', `Audio engine unreachable: ${e.message}`);
+  }
+  if (!res.ok) {
+    const { code, message } = await readError(res);
+    throw new ServerError(code, message, res.status);
+  }
+  return {
+    bytes: new Uint8Array(await res.arrayBuffer()),
+    duration: Number(res.headers.get('x-kuyim-duration') || 0),
+    width: Number(res.headers.get('x-kuyim-width') || 0),
+    height: Number(res.headers.get('x-kuyim-height') || 0),
+  };
+}

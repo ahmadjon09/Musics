@@ -2,22 +2,26 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { TEXTS } from '../tgcloud/lib/texts-data.js';
 import {
+  LANGS,
   chunkText,
   detectLang,
   esc,
   findUrl,
   formatDuration,
+  linkKind,
   parseSourceKey,
   safeFilename,
+  shouldHandleMessage,
   shorten,
   sourceKey,
   t,
   tracksCount,
 } from '../tgcloud/lib/text.js';
 
-test('every legacy text key exists in uz/ru/en', () => {
+test('every text key exists in all five languages', () => {
+  assert.deepEqual(Object.keys(LANGS).sort(), ['en', 'ru', 'tg', 'tr', 'uz']);
   for (const [key, entry] of Object.entries(TEXTS)) {
-    for (const lang of ['uz', 'ru', 'en']) {
+    for (const lang of ['uz', 'ru', 'en', 'tr', 'tg']) {
       assert.equal(typeof entry[lang], 'string', `${key}.${lang}`);
       assert.ok(entry[lang].length > 0, `${key}.${lang} empty`);
     }
@@ -33,6 +37,8 @@ test('t() interpolates placeholders and falls back to en', () => {
 test('detectLang from Telegram language_code', () => {
   assert.equal(detectLang({ language_code: 'uz' }), 'uz');
   assert.equal(detectLang({ language_code: 'ru-RU' }), 'ru');
+  assert.equal(detectLang({ language_code: 'tr' }), 'tr');
+  assert.equal(detectLang({ language_code: 'tg' }), 'tg');
   assert.equal(detectLang({ language_code: 'de' }), null);
   assert.equal(detectLang(null), null);
 });
@@ -45,6 +51,9 @@ test('tracksCount pluralization', () => {
   assert.equal(tracksCount('ru', 5), '5 треков');
   assert.equal(tracksCount('ru', 11), '11 треков');
   assert.equal(tracksCount('uz', 7), '7 ta trek');
+  assert.equal(tracksCount('tr', 1), '1 parça');
+  assert.equal(tracksCount('tr', 5), '5 parça');
+  assert.equal(tracksCount('tg', 4), '4 трек');
 });
 
 test('escapes HTML', () => {
@@ -77,4 +86,31 @@ test('chunkText respects the size cap', () => {
   assert.ok(chunks.length > 1);
   for (const c of chunks) assert.ok(c.length <= 4000);
   assert.equal(chunks.join('').replaceAll('\n', '').length, long.replaceAll('\n', '').length);
+});
+
+test('linkKind routing', () => {
+  assert.equal(linkKind('https://www.youtube.com/playlist?list=PL123'), 'playlist');
+  assert.equal(linkKind('https://www.youtube.com/watch?v=abcdefghijk&list=PL1'), 'playlist');
+  assert.equal(linkKind('https://www.youtube.com/watch?v=abcdefghijk'), 'audio');
+  assert.equal(linkKind('https://music.youtube.com/watch?v=abcdefghijk'), 'audio');
+  assert.equal(linkKind('https://youtu.be/abcdefghijk'), 'audio');
+  assert.equal(linkKind('https://www.youtube.com/shorts/abcdefghijk'), 'media');
+  assert.equal(linkKind('https://soundcloud.com/a/b'), 'audio');
+  assert.equal(linkKind('https://x.com/u/status/123'), 'media');
+  assert.equal(linkKind('https://www.threads.net/t/ABC123'), 'media');
+  assert.equal(linkKind('https://www.instagram.com/p/ABC123/'), 'media');
+  assert.equal(linkKind('https://www.tiktok.com/@u/video/1'), 'media');
+  assert.equal(linkKind('not a url'), 'skip');
+});
+
+test('group gate silences plain chatter only', () => {
+  const group = { chat: { type: 'group', id: 1 } };
+  assert.equal(shouldHandleMessage({ ...group, text: 'hello everyone' }, 'KuyimUZbot'), false);
+  assert.equal(shouldHandleMessage({ ...group, text: '/help' }, 'KuyimUZbot'), true);
+  assert.equal(shouldHandleMessage({ ...group, text: 'check https://x.com/a/status/1' }, 'KuyimUZbot'), true);
+  assert.equal(shouldHandleMessage({ ...group, text: '@KuyimUZbot play this' }, 'KuyimUZbot'), true);
+  assert.equal(shouldHandleMessage({ ...group, voice: { file_id: 'v' } }, 'KuyimUZbot'), true);
+  assert.equal(shouldHandleMessage({ ...group, reply_to_message: { from: { is_bot: true } }, text: 'nice' }, 'KuyimUZbot'), true);
+  const priv = { chat: { type: 'private', id: 2 }, text: 'hello' };
+  assert.equal(shouldHandleMessage(priv, 'KuyimUZbot'), true);
 });
