@@ -207,8 +207,11 @@ fn relevance_score(query_norm: &str, query_tokens: &HashSet<String>, track: &Tra
     }
 
     score -= 3.0 * noise_count(&track.title) as f64;
-    let extra: HashSet<&String> = c_tokens.difference(query_tokens).difference(&a_tokens).collect();
-    score -= (extra.len() as f64 * 1.5).min(9.0);
+    let extra_count = c_tokens
+        .iter()
+        .filter(|tok| !query_tokens.contains(*tok) && !a_tokens.contains(*tok))
+        .count();
+    score -= (extra_count as f64 * 1.5).min(9.0);
 
     let q_variants = variant_terms(query_norm);
     let c_variants = variant_terms(&combined);

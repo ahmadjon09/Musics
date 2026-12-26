@@ -32,7 +32,18 @@ jobs:
       - name: Install musl linker
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Test (shared ranking vectors + unit tests)
-        run: cargo test
+        run: |
+          set -o pipefail
+          cargo test 2>&1 | tee /tmp/cargo-test.log
+      - name: Annotate Rust errors
+        if: failure()
+        run: |
+          grep -E "^(error|warning: unused)" /tmp/cargo-test.log 2>/dev/null | head -30 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
+          grep -E "^\s+--> src/" /tmp/cargo-test.log 2>/dev/null | head -10 | while IFS= read -r line; do
+            echo "::error::rustc:${line}"
+          done
       - name: Build static release binary
         run: cargo build --release --target x86_64-unknown-linux-musl
       - name: Smoke test
