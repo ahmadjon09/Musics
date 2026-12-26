@@ -1,0 +1,8 @@
+{
+  // KuyimUZbot project config. Deploy: `npm run deploy` (gen-config + push),
+  // then apply schema changes with `npx tgcloud migrate` (CI: --safe).
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+  "schedules": {
+    "cleanup": { "task": "cleanup", "cron": "30 4 * * *", "input": {} }
+  }
+}

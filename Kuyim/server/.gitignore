@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+# A prebuilt bin/kuyim-core (from the build-rust-core workflow artifact) is
+# committed on purpose when present: the Space sync carries it verbatim.
+*.egg-info/
