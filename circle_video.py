@@ -26,7 +26,11 @@ CIRCLE_SIZE = 512  # even, Telegram-friendly
 CIRCLE_FPS = 30
 
 
-class CircleError(Exception):
+class ConversionError(Exception):
+    """A media conversion failed."""
+
+
+class CircleError(ConversionError):
     """The video could not be turned into a round video note."""
 
 
@@ -72,5 +76,39 @@ def make_circle(data, timeout=120):
             raise CircleError(f"ffmpeg failed ({type(e).__name__})") from e
         if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
             raise CircleError("ffmpeg produced no output")
+        with open(dst, "rb") as f:
+            return f.read()
+
+
+GIF_MAX_SECONDS = 10
+GIF_WIDTH = 480
+GIF_FPS = 15
+
+
+def make_gif(data, timeout=180):
+    """Video/animation bytes → looping GIF animation bytes (first
+    GIF_MAX_SECONDS, ≤480px wide). One ffmpeg pass with the classic
+    split → palettegen → paletteuse graph (one shared 256-colour palette
+    for the whole clip — no banding soup)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ConversionError("ffmpeg is not available")
+    if not data:
+        raise ConversionError("empty input")
+    vf = (f"fps={GIF_FPS},scale={GIF_WIDTH}:-2:flags=lanczos,"
+          "split[a][b];[a]palettegen[p];[b][p]paletteuse")
+    with tempfile.TemporaryDirectory(prefix="musics-gif-") as d:
+        src = os.path.join(d, "input")
+        dst = os.path.join(d, "clip.gif")
+        with open(src, "wb") as f:
+            f.write(data)
+        cmd = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", src,
+               "-t", str(GIF_MAX_SECONDS), "-vf", vf, "-loop", "0", dst]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=timeout)
+        except Exception as e:
+            raise ConversionError(f"ffmpeg failed ({type(e).__name__})") from e
+        if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+            raise ConversionError("ffmpeg produced no output")
         with open(dst, "rb") as f:
             return f.read()
