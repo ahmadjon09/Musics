@@ -20,7 +20,8 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
   exact title/artist matches always stay in the top-3, while unrequested
   remix/slowed/nightcore/live edits are pushed below the originals (`ranking.py`)
 - 🎙 Song recognition from voice messages, audio and video notes — with a cover-art card
-  (album, year, genre), reactions and a message effect
+  (album, year, genre), reactions, a message effect and **effect buttons** under the card
+  (🐌 Slow / ⚡ Nightcore / 🔊 Bass applied to your original file in one tap)
 - 📥 **Downloads from links** — TikTok, Instagram (posts, Reels, **Stories**), YouTube, X/Twitter,
   Facebook (videos & Reels), Pinterest, Reddit, VK…
   Videos, photos and whole carousels (sent as albums). Every source has its own bounded
@@ -220,6 +221,10 @@ yt-dlp alone does not support all image posts. Pinterest image pins also have a 
 YouTube extraction requires a current yt-dlp, its EJS components and a supported Node.js runtime
 (Node 20 or newer); rebuild the Space after updating dependencies. Some posts may still require
 cookies, be private, or be blocked by the source site; a runtime alone cannot bypass those restrictions.
+Cobalt requests pin `localProcessing: disabled` + `allowH265: false` (server-side tunnels,
+no HEVC Telegram refuses), retry once on transport/5xx failures, and YouTube audio asks
+for `youtubeBetterAudio`. If an instance still answers `local-processing`, the merge/
+remux is finished locally with one ffmpeg pass (`_media_cobalt_local`).
 
 Link handling order (`_download_media_inner`): **the link itself first** — a direct
 `.mp4/.jpg/.gif/.mp3/.m3u8` URL is fetched straight away (kind sniffed from the actual
@@ -228,7 +233,7 @@ yt-dlp with its per-source fallbacks. **One link = one post:** YouTube playlist 
 collapse to a single video (the `?v=` one, or the playlist's first) — a playlist link
 never downloads the whole list. Under every sent video there is a **⭕ Circle** button
 (and `/circle` as a reply to any video) that converts it to a round Telegram video note
-(square crop, ≤512 px, ≤60 s, muted — `circle_video.py`).
+(square crop, ≤512 px, ≤60 s, sound kept — clients start circles muted, tap for sound; `circle_video.py`).
 
 Media kinds/dimensions/durations come from header parsing only (`media_probe.py`):
 the same std-only Rust binary lives in `rust_core/` (built by the
@@ -307,6 +312,8 @@ every failure maps to a clear i18n error message instead of a generic one:
   If extraction finds no formats, `x_media_variants()` asks the public fxtwitter API for the
   tweet's MP4 variants **sorted by bitrate** and downloads the best one — including GIF
   tweets (`media.gif`; X stores GIFs as silent MP4s, sent back as Telegram animations).
+  Multi-photo posts use fxtwitter's `media.photos` (ordered, full-size `name=orig`) —
+  the reliable carousel path when cobalt/yt-dlp can't extract the post.
   Photo-only posts fall back to the status-page/oEmbed thumbnails. `x.com` and
   `twitter.com` (incl. `www`/`mobile`) are both recognised. Carousel GIFs are classified
   by sniffing the downloaded bytes, never by filename.

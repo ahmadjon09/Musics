@@ -339,7 +339,7 @@ class ParallelItemDownloadTests(unittest.TestCase):
             "AUDIO_EXT": {"mp3", "m4a", "opus"},
             "fetch_limited": Mock(return_value=(b"blob", "image/jpeg")),
             "is_x_url": x_media.is_x_url,
-            "x_photo_urls": Mock(return_value=[]),
+            "x_photo_urls": Mock(return_value=[]), "x_photo_urls_fx": Mock(return_value=[]),
             "is_facebook_post": facebook_media.is_facebook_post,
             "GALLERY_DL_COOKIE_FILE": "",
             "YTDLP_COOKIE_FILE": "",
