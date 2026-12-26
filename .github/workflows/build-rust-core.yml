@@ -21,8 +21,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     defaults:
       run:
         working-directory: Kuyim/server/rust_core
@@ -44,24 +42,6 @@ jobs:
           grep -E "^error" /tmp/cargo-test.log 2>/dev/null | head -10 | while IFS= read -r line; do
             echo "::error::${line}"
           done
-      # TEMP diagnostic: publish the cargo log to the ci-diagnostics
-      # branch (job logs live on a blob host). Remove when green.
-      - name: Publish cargo log to ci-diagnostics branch
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd "$GITHUB_WORKSPACE"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git config user.name "github-actions[bot]"
-          git fetch origin ci-diagnostics 2>/dev/null || true
-          git checkout ci-diagnostics 2>/dev/null || git checkout --orphan ci-diagnostics
-          git rm -r --cached . >/dev/null 2>&1 || true
-          mkdir -p rust
-          cp /tmp/cargo-test.log "rust/cargo-test-${{ github.run_id }}.txt"
-          git add "rust/cargo-test-${{ github.run_id }}.txt"
-          git commit -q -m "cargo log run ${{ github.run_id }}"
-          git push origin ci-diagnostics
       - name: Build static release binary
         run: cargo build --release --target x86_64-unknown-linux-musl
       - name: Smoke test
