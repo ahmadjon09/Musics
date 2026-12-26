@@ -23,7 +23,10 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
   (album, year, genre), reactions, a message effect and **effect buttons** under the card
   (🐌 Slow / ⚡ Nightcore / 🔊 Bass applied to your original file in one tap)
 - 📥 **Downloads from links** — TikTok, Instagram (posts, Reels, **Stories**), YouTube, X/Twitter,
-  Facebook (videos & Reels), Pinterest, Reddit, VK…
+  Facebook (videos, Reels & photo posts), Pinterest, Reddit, VK, **Bluesky, Tumblr, Imgur,
+  Mastodon, Threads and public Telegram posts** (t.me)… plus ~20 more services through the
+  self-hosted Cobalt instance (Dailymotion, Vimeo, Twitch clips, Snapchat, Bilibili,
+  Newgrounds, Streamable…)
   Videos, photos and whole carousels (sent as albums). Every source has its own bounded
   fallback chain (page-JSON / fxtwitter / gallery-dl / m3u8) with clear error messages.
   Under a video: **🎵 Find the music** (recognises the song used in it), **🎧 Audio**
@@ -80,7 +83,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `TG_READ_TIMEOUT` | no | Read timeout in seconds for Telegram Bot API calls (default `25`). pyTelegramBotAPI retries transient errors (`RETRY_ON_ERROR`) 3 times; file uploads use `UPLOAD_TIMEOUT=180` s so a 50 MB file is never cut off mid-transfer. |
 | `ADMIN_IDS` | no | Comma/space separated Telegram user IDs (e.g. `123456789,987654321`) allowed to use the **Admin Panel** in the Mini App: status, logs, broadcast, cache clear, maintenance toggle. Unset = no admin. Keep this private. |
 | `WEBAPP_URL` | no | Public HTTPS URL of the Mini App (e.g. `https://<you>.hf.space/miniapp/`). Set together with `ADMIN_IDS` for the full experience; the bot menu button opens the Mini App automatically when this is set. |
-| `GALLERY_DL_COOKIE_FILE` | no | Optional path to a private Netscape cookie jar used by gallery-dl for Facebook photo downloads (same format/secret rules as `YTDLP_COOKIE_FILE`). Not required for public posts. |
+| `GALLERY_DL_COOKIE_FILE` | no | Optional path to a private Netscape cookie jar used by gallery-dl (Facebook photo posts and the Bluesky/Tumblr/Reddit/Imgur/Mastodon fallback; same format/secret rules as `YTDLP_COOKIE_FILE`). Falls back to `YTDLP_COOKIE_FILE` when unset. Not required for public posts. |
 
 ### SoundCloud login (optional)
 
@@ -297,7 +300,7 @@ which opens the Mini App directly on the Dashboard tab.
   a new message. The track list itself is classic HTML (raw line breaks preserved, bold,
   italic, code), identical to the pre-rework format.
 
-### Source-specific media downloads (Pinterest, X, Facebook, Instagram Stories)
+### Source-specific media downloads (Pinterest, X, Facebook, Instagram Stories, Threads, Telegram, gallery-dl networks)
 
 Each source has a **bounded fallback chain** (`SOURCE_TIMEOUTS` + `_run_source` in `app.py`,
 per-source `timeout`s in the modules) that only runs when yt-dlp itself produced no files, and
@@ -329,6 +332,21 @@ every failure maps to a clear i18n error message instead of a generic one:
 - **Instagram posts/Reels** — unchanged: custom `InstagramMediaIE` keeps original photo slides
   (up to 30 items) and the post's music (`clips_music_attribution_info`) is surfaced under the
   media.
+- **Bluesky / Tumblr / Reddit / Imgur / Mastodon** — `gallery_media.py` detects single-post
+  links on these networks (never whole profiles/subreddits) and runs gallery-dl
+  (`--dump-json`) for the direct media URLs; bytes then flow through the same bounded
+  pipeline as every other fallback. Cobalt/yt-dlp still try Bluesky/Reddit video first
+  where they work — gallery-dl covers what they miss (photo posts, Reddit galleries,
+  Tumblr photos, Mastodon attachments, Imgur albums).
+- **Threads** (`threads.net`/`threads.com` `/@user/post/…` and `/t/…`) — no upstream
+  extractor exists (Cobalt has no Threads service; the yt-dlp Threads PR was closed
+  unmerged; gallery-dl has none), so `threads_media.py` reads the public page's embedded
+  media JSON in document order (carousel photos/videos), excluding avatar images.
+  Private/login-gated posts yield no media and end in the generic download error.
+- **Public Telegram posts** (`t.me/<channel>/<id>`, `t.me/s/…`) — `telegram_media.py`
+  reads the server-rendered preview page (`t.me/s/…`): only the requested message's
+  photos/videos are collected (replies below it are separate messages), with an
+  `og:image` fallback for photo-only posts. Private channels have no preview page.
 
 ### BotFather settings (for inline mode)
 

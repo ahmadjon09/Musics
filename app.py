@@ -72,6 +72,9 @@ from x_media import (is_x_url, x_format, x_format_sort, x_media_variants,
 from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post,
                             download_facebook_photos, facebook_video_url, GalleryDlError)
 from pinterest_media import is_pinterest_url, pinterest_media_url
+from gallery_media import download_gallery_refs, gallery_kind
+from threads_media import is_threads_url, threads_media_urls
+from telegram_media import is_telegram_post_url, telegram_media_urls
 from instagram_music import music_in_post, best_track_in_post
 from ranking import rank_results, relevance_score, pin_exact_match
 import status as _bot_status
@@ -1962,6 +1965,8 @@ def _media_ytdlp(url):
 # Hard ceiling for one source-specific fallback attempt (seconds). The primary
 # yt-dlp extraction is bounded by its own socket_timeout/retries.
 SOURCE_TIMEOUTS = {"pinterest": 45, "x": 45, "facebook": 60, "instagram": 45,
+                   "threads": 90, "telegram": 60, "bluesky": 90, "tumblr": 90,
+                   "reddit": 90, "imgur": 90, "mastodon": 90,
                    "default": 60}
 
 
@@ -1974,6 +1979,13 @@ def _source_kind(url):
         return "facebook"
     if is_instagram_post(url) or is_instagram_story(url):
         return "instagram"
+    if is_threads_url(url):
+        return "threads"
+    if is_telegram_post_url(url):
+        return "telegram"
+    kind = gallery_kind(url)
+    if kind:
+        return kind
     return "default"
 
 
@@ -2108,6 +2120,75 @@ def _instagram_story_fallback(url, opts=None):
     return _source_video_item(media_url, "instagram-story")
 
 
+def _items_from_media_urls(urls, label):
+    """Download bare media URLs concurrently into pipeline items (kind from
+    the actual bytes). Used by the Threads/Telegram scrapers."""
+    def build(media_url):
+        blob, ctype = fetch_limited(media_url)
+        kind = sniff_kind(blob) or media_kind(media_url, ctype)
+        if kind == "document":
+            return None
+        ext = _ext(media_url)
+        if kind == "animation" and blob[:6] in (b"GIF87a", b"GIF89a"):
+            ext = "gif"
+        elif ext not in PHOTO_EXT | VIDEO_EXT | AUDIO_EXT:
+            ext = {"photo": "jpg", "video": "mp4", "animation": "mp4", "audio": "mp3"}.get(kind, "bin")
+        return media_item(kind, blob, f"{label}.{ext}")
+
+    return _fetch_items_parallel(urls, build, label=label)
+
+
+def _threads_fallback(url, opts=None):
+    """Threads posts: cobalt/yt-dlp/gallery-dl have no Threads extractor;
+    read the public page's embedded media JSON (threads_media.py)."""
+    if not is_threads_url(url):
+        return None
+    urls = threads_media_urls(url)
+    if not urls:
+        return None
+    items = _items_from_media_urls(urls[:MAX_CAROUSEL_ITEMS], "threads")
+    return {"items": items, "title": None} if items else None
+
+
+def _telegram_fallback(url, opts=None):
+    """Public Telegram posts (t.me/s/...): media from the preview page."""
+    if not is_telegram_post_url(url):
+        return None
+    urls = telegram_media_urls(url)
+    if not urls:
+        return None
+    items = _items_from_media_urls(urls[:MAX_CAROUSEL_ITEMS], "telegram")
+    return {"items": items, "title": None} if items else None
+
+
+def _gallery_fallback(url, opts=None):
+    """Bluesky/Tumblr/Reddit/Imgur/Mastodon posts: gallery-dl direct URLs,
+    downloaded through the bounded pipeline like every other fallback."""
+    if not gallery_kind(url):
+        return None
+    cookie_file = GALLERY_DL_COOKIE_FILE or YTDLP_COOKIE_FILE or None
+    try:
+        refs = download_gallery_refs(url, cookie_file=cookie_file, timeout=40)
+    except Exception as e:
+        log.info("gallery-dl fallback failed (%s)", type(e).__name__)
+        return None
+
+    def build(ref):
+        blob, ctype = fetch_limited(ref["url"])
+        kind = sniff_kind(blob) or media_kind(ref.get("name") or ref["url"], ctype)
+        if kind == "document":
+            return None
+        ext = _ext(ref.get("name") or ref["url"])
+        if kind == "animation" and blob[:6] in (b"GIF87a", b"GIF89a"):
+            ext = "gif"
+        elif ext not in PHOTO_EXT | VIDEO_EXT | AUDIO_EXT:
+            ext = {"photo": "jpg", "video": "mp4", "animation": "mp4", "audio": "mp3"}.get(kind, "bin")
+        return media_item(kind, blob, f"post.{ext}")
+
+    items = _fetch_items_parallel(refs, build, label="gallery-dl item")
+    return {"items": items, "title": None} if items else None
+
+
 def _media_fallbacks(url):
     """Ordered, source-specific fallbacks for a URL (tried only when the
     primary yt-dlp extraction produced no files)."""
@@ -2121,6 +2202,12 @@ def _media_fallbacks(url):
         return [_facebook_video_fallback]
     if is_instagram_story(url):
         return [_instagram_story_fallback]
+    if is_threads_url(url):
+        return [_threads_fallback]
+    if is_telegram_post_url(url):
+        return [_telegram_fallback]
+    if gallery_kind(url) in ("bluesky", "tumblr", "reddit", "imgur", "mastodon"):
+        return [_gallery_fallback]
     return []
 
 
