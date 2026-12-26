@@ -1,9 +1,35 @@
+# Dependencies
 node_modules/
-.tgcloud/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Environment
+.env
+.env.*
+
+# Python
 __pycache__/
 *.pyc
-.pytest_cache/
 .venv/
-.env
-# Generated from CI secrets by Kuyim/bot/scripts/gen-config.mjs — never commit.
-Kuyim/bot/tgcloud/lib/config.js
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Runtime cache (SQLite database + WAL side files; legacy JSON kept for one-time migration)
+cache.json
+cache.json.tmp
+.cache-*.tmp
+cache.db
+cache.db-wal
+cache.db-shm
+
+# Browser session cookies are secrets
+cookie.txt
+cookies*.txt
+*-cookies.txt

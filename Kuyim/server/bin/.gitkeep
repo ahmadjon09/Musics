@@ -1,3 +1,0 @@
-# Drop the CI-built kuyim-core binary here (linux x86_64, statically linked
-# if built with musl) — app.py/core_bridge prefers it over building with a
-# system rustc, and over the Python mirror. See ../rust_core/README.md.
