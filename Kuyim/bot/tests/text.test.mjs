@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { TEXTS } from '../tgcloud/lib/texts-data.js';
 import {
   LANGS,
+  canClaimAdmin,
   chunkText,
   detectLang,
   esc,
@@ -113,4 +114,23 @@ test('group gate silences plain chatter only', () => {
   assert.equal(shouldHandleMessage({ ...group, reply_to_message: { from: { is_bot: true } }, text: 'nice' }, 'KuyimUZbot'), true);
   const priv = { chat: { type: 'private', id: 2 }, text: 'hello' };
   assert.equal(shouldHandleMessage(priv, 'KuyimUZbot'), true);
+});
+
+test('first-admin claim rules', () => {
+  // nobody configured anywhere + private chat -> claim allowed
+  assert.equal(canClaimAdmin({ hasConfigAdmins: false, hasDbAdmin: false, priv: true }), true);
+  // config already has admins -> locked
+  assert.equal(canClaimAdmin({ hasConfigAdmins: true, hasDbAdmin: false, priv: true }), false);
+  // a DB admin already exists -> locked forever
+  assert.equal(canClaimAdmin({ hasConfigAdmins: false, hasDbAdmin: true, priv: true }), false);
+  // groups never claim
+  assert.equal(canClaimAdmin({ hasConfigAdmins: false, hasDbAdmin: false, priv: false }), false);
+});
+
+test('ping_token_missing exists in all five languages', () => {
+  for (const lang of ['uz', 'ru', 'en', 'tr', 'tg']) {
+    const text = t(lang, 'ping_token_missing');
+    assert.notEqual(text, 'ping_token_missing', lang);
+    assert.match(text, /KUYIM_API_TOKEN/);
+  }
 });

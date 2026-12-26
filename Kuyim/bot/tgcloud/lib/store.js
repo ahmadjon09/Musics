@@ -66,6 +66,20 @@ export async function countUsers() {
   return db.$count(users);
 }
 
+export async function hasAnyAdmin() {
+  const [row] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.isAdmin, true))
+    .limit(1)
+    .run();
+  return Boolean(row);
+}
+
+export async function promoteUser(userId) {
+  await db.update(users).set({ isAdmin: true }).where(eq(users.id, userId)).run();
+}
+
 // ---------------------------------------------------------------- sessions
 
 export async function saveSession({ chatId, userId, query, header, tracks }) {

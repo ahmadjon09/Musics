@@ -68,6 +68,7 @@ const EXTRA_TEXTS = {
   fav_added: { en: '⭐ Added to favorites', ru: '⭐ Добавлено в избранное', uz: '⭐ Sevimlilarga qo‘shildi', tr: '⭐ Favorilere eklendi', tg: '⭐ Ба дӯстдоштаҳо илова шуд' },
   fav_removed: { en: 'Removed from favorites', ru: 'Удалено из избранного', uz: 'Sevimlilardan olib tashlandi', tr: 'Favorilerden kaldırıldı', tg: 'Аз дӯстдоштаҳо нест карда шуд' },
   ping_ok: { en: '🏓 Audio engine: {core}, yt-dlp {yt}', ru: '🏓 Аудиодвижок: {core}, yt-dlp {yt}', uz: '🏓 Audio dvigatel: {core}, yt-dlp {yt}', tr: '🏓 Ses motoru: {core}, yt-dlp {yt}', tg: '🏓 Муҳаррики аудио: {core}, yt-dlp {yt}' },
+  ping_token_missing: { en: '⚠️ The engine has no API token configured — set KUYIM_API_TOKEN on the Space (same value as the GitHub secret).', ru: '⚠️ На движке не настроен токен API — задайте KUYIM_API_TOKEN на Space (то же значение, что и в секрете GitHub).', uz: '⚠️ Dvigateldа API token sozlanmagan — Space’da KUYIM_API_TOKEN ni qo‘ying (GitHub secret’dagi bilan bir xil qiymat).', tr: '⚠️ Motorda API tokeni ayarlanmamış — Space’te KUYIM_API_TOKEN’i ayarlayın (GitHub gizli değeriyle aynı değer).', tg: '⚠️ Дар муҳаррик токени API танзим нашудааст — дар Space KUYIM_API_TOKEN-ро гузоред (ҳамон қимати сирри GitHub).' },
   ping_fail: { en: '🏓 Audio engine is unreachable right now.', ru: '🏓 Аудиодвижок сейчас недоступен.', uz: '🏓 Audio dvigatel hozircha mavjud emas.', tr: '🏓 Ses motoruna şu an ulaşılamıyor.', tg: '🏓 Муҳаррики аудио ҳоло дастнорас аст.' },
   setspace_usage: { en: 'Usage: /setspace https://your-space.hf.space', ru: 'Использование: /setspace https://your-space.hf.space', uz: 'Ishlatish: /setspace https://your-space.hf.space', tr: 'Kullanım: /setspace https://your-space.hf.space', tg: 'Истифода: /setspace https://your-space.hf.space' },
   setspace_ok: { en: '✅ Audio engine URL updated.', ru: '✅ URL аудиодвижка обновлён.', uz: '✅ Audio dvigatel manzili yangilandi.', tr: '✅ Ses motoru URL’si güncellendi.', tg: '✅ Нишонии муҳаррики аудио нав карда шуд.' },
@@ -245,4 +246,12 @@ export function shouldHandleMessage(message, botUsernameValue) {
     return true;
   }
   return false;
+}
+
+// May this user claim the first admin? Only in a private chat, and only
+// when NO admin exists anywhere (neither ADMIN_IDS config nor the DB).
+// This unblocks the deadlock where ADMIN_IDS was left empty in CI:
+// without a claim path nobody could ever open /admin or /setupbot.
+export function canClaimAdmin({ hasConfigAdmins, hasDbAdmin, priv }) {
+  return Boolean(priv) && !hasConfigAdmins && !hasDbAdmin;
 }

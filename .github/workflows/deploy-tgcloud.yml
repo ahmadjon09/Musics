@@ -79,6 +79,24 @@ jobs:
           KUYIM_API_TOKEN: ${{ secrets.KUYIM_API_TOKEN }}
           ADMIN_IDS: ${{ vars.ADMIN_IDS }}
         run: node scripts/gen-config.mjs
+      - name: Validate engine secrets (fail fast on silent breakage)
+        env:
+          SPACE_URL: ${{ vars.SPACE_URL }}
+          KUYIM_API_TOKEN: ${{ secrets.KUYIM_API_TOKEN }}
+          ADMIN_IDS: ${{ vars.ADMIN_IDS }}
+        run: |
+          fail=0
+          if [ -z "$KUYIM_API_TOKEN" ]; then
+            echo "::error::KUYIM_API_TOKEN GitHub secret is not set. The bot would be deployed with an empty token and every engine call would fail (401): search/recognize/links all break while the Space itself is healthy. Set the secret to the SAME value as the HF Space secret, then re-run this workflow."
+            fail=1
+          fi
+          if [ -z "$SPACE_URL" ]; then
+            echo "::warning::SPACE_URL variable is not set. The bot will rely on a /setspace override or fail with 'not configured'. Set it to https://<user>-<space>.hf.space"
+          fi
+          if [ -z "$ADMIN_IDS" ]; then
+            echo "::warning::ADMIN_IDS variable is empty. The first user to send /setupbot in a private chat will claim admin (then run /setupbot again to apply the bot profile)."
+          fi
+          exit $fail
       - name: Sync local snapshot from the cloud
         # Stateless runners start without .tgcloud/ state; fetch makes
         # the concurrency check compare against the real cloud revision.
