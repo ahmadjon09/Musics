@@ -190,11 +190,76 @@ TEXTS = {
         "ru": "Не удалось сделать кружок из этого видео.",
         "uz": "Bu videodan dumaloq video qilib bo'lmadi.",
     },
-    "circle_hint": {
-        "en": "Reply to a video message with /circle and I'll send it back as a round video note.",
-        "ru": "Ответьте на видеосообщение командой /circle — пришлю его кружком.",
-        "uz": "Video xabarga /circle deb javob bering — dumaloq video qilib yuboraman.",
+    "circle_wait": {
+        "en": "📹 Send a video now and I'll send it back as a round video note. (5 minutes — /cancel to stop)",
+        "ru": "📹 Пришлите видео сейчас — верну его кружком. (5 минут — /cancel чтобы отменить)",
+        "uz": "📹 Endi video yuboring — dumaloq video qilib qaytaraman. (5 daqiqa — bekor qilish uchun /cancel)",
     },
+    "cancelled": {"en": "Cancelled.", "ru": "Отменено.", "uz": "Bekor qilindi."},
+    "effect_hint": {
+        "en": "Reply to an audio or video message with /slow, /nightcore or /bass.",
+        "ru": "Ответьте на аудио или видео сообщением /slow, /nightcore или /bass.",
+        "uz": "Audio yoki videoga /slow, /nightcore yoki /bass deb javob bering.",
+    },
+    "effect_failed": {
+        "en": "Couldn't apply that effect.",
+        "ru": "Не удалось применить эффект.",
+        "uz": "Effekt qo'llanilmadi.",
+    },
+    "fx_slow": {"en": "🐌 Slowed + reverb", "ru": "🐌 Slowed + reverb", "uz": "🐌 Slowed + reverb"},
+    "fx_nightcore": {"en": "⚡ Nightcore", "ru": "⚡ Nightcore", "uz": "⚡ Nightcore"},
+    "fx_bass": {"en": "🔊 Bass boosted", "ru": "🔊 Усиленный бас", "uz": "🔊 Bass kuchaytirildi"},
+    "sticker_hint": {
+        "en": "Reply to a photo or video with /sticker.",
+        "ru": "Ответьте на фото или видео командой /sticker.",
+        "uz": "Rasm yoki videoga /sticker deb javob bering.",
+    },
+    "sticker_failed": {
+        "en": "Couldn't make a sticker from this.",
+        "ru": "Не удалось сделать стикер из этого.",
+        "uz": "Bundan stiker qilib bo'lmadi.",
+    },
+    "gif_hint": {
+        "en": "Reply to a video with /gif.",
+        "ru": "Ответьте на видео командой /gif.",
+        "uz": "Videoga /gif deb javob bering.",
+    },
+    "gif_failed": {
+        "en": "Couldn't make a GIF from this.",
+        "ru": "Не удалось сделать GIF из этого.",
+        "uz": "Bundan GIF qilib bo'lmadi.",
+    },
+    "qr_usage": {
+        "en": "Usage: /qr <text or link>",
+        "ru": "Использование: /qr <текст или ссылка>",
+        "uz": "Ishlatish: /qr <matn yoki havola>",
+    },
+    "qr_failed": {
+        "en": "Couldn't make a QR code.",
+        "ru": "Не удалось сделать QR-код.",
+        "uz": "QR kod qilib bo'lmadi.",
+    },
+    "info_hint": {
+        "en": "Reply to a photo, video or audio message with /info.",
+        "ru": "Ответьте на фото, видео или аудио командой /info.",
+        "uz": "Rasm, video yoki audioga /info deb javob bering.",
+    },
+    "info_failed": {
+        "en": "Couldn't inspect that media.",
+        "ru": "Не удалось проверить этот файл.",
+        "uz": "Bu faylni tekshirib bo'lmadi.",
+    },
+    "info_media": {"en": "📄 Media info", "ru": "📄 Информация о файле", "uz": "📄 Fayl ma'lumoti"},
+    "info_kind": {"en": "Type", "ru": "Тип", "uz": "Turi"},
+    "info_size": {"en": "Size", "ru": "Размер", "uz": "Hajmi"},
+    "info_dimensions": {"en": "Dimensions", "ru": "Разрешение", "uz": "O'lchamlari"},
+    "info_duration": {"en": "Duration", "ru": "Длительность", "uz": "Davomiyligi"},
+    "info_frames": {"en": "Frames", "ru": "Кадры", "uz": "Kadrlar"},
+    "info_bitrate": {"en": "Bitrate", "ru": "Битрейт", "uz": "Bitreyt"},
+    "info_animated": {"en": "Animated", "ru": "Анимированный", "uz": "Animatsiyali"},
+    "coin_heads": {"en": "🪙 Heads!", "ru": "🪙 Орёл!", "uz": "🪙 Gerb!"},
+    "coin_tails": {"en": "🪙 Tails!", "ru": "🪙 Решка!", "uz": "🪙 Raqam!"},
+    "roll_result": {"en": "🎲 You rolled <b>{n}</b>", "ru": "🎲 Вам выпало <b>{n}</b>", "uz": "🎲 Sizga <b>{n}</b> tushdi"},
     "err_too_big": {
         "en": "This file is larger than 50 MB — Telegram doesn't let bots send it.",
         "ru": "Файл больше 50 МБ — Telegram не позволяет ботам отправлять такие файлы.",
@@ -346,6 +411,17 @@ TEXTS = {
     "cmd_lyrics": {"en": "Get song lyrics", "ru": "Текст песни", "uz": "Qo'shiq matni"},
     "cmd_lang": {"en": "Change language", "ru": "Сменить язык", "uz": "Tilni o'zgartirish"},
     "cmd_help": {"en": "What I can do", "ru": "Что я умею", "uz": "Nimalar qila olaman"},
+    "cmd_circle": {"en": "Round video note from a video", "ru": "Кружок из видео", "uz": "Videodan dumaloq video"},
+    "cmd_sticker": {"en": "Sticker from a photo/video (reply)", "ru": "Стикер из фото/видео (ответом)", "uz": "Rasm/videodan stiker (javob)"},
+    "cmd_gif": {"en": "GIF from a video (reply)", "ru": "GIF из видео (ответом)", "uz": "Videodan GIF (javob)"},
+    "cmd_qr": {"en": "QR code from text", "ru": "QR-код из текста", "uz": "Matndan QR kod"},
+    "cmd_info": {"en": "Media properties (reply)", "ru": "Свойства файла (ответом)", "uz": "Fayl xususiyatlari (javob)"},
+    "cmd_slow": {"en": "Slowed + reverb (reply to audio)", "ru": "Slowed + reverb (ответом на аудио)", "uz": "Slowed + reverb (audioga javob)"},
+    "cmd_nightcore": {"en": "Nightcore (reply to audio)", "ru": "Nightcore (ответом на аудио)", "uz": "Nightcore (audioga javob)"},
+    "cmd_bass": {"en": "Bass boost (reply to audio)", "ru": "Усиление баса (ответом на аудио)", "uz": "Bass kuchaytirish (audioga javob)"},
+    "cmd_roll": {"en": "Roll a dice", "ru": "Бросить кубик", "uz": "Toshlama"},
+    "cmd_coin": {"en": "Flip a coin", "ru": "Подбросить монетку", "uz": "Tanga o'ynash"},
+    "cmd_cancel": {"en": "Cancel waiting mode", "ru": "Отменить ожидание", "uz": "Kutishni bekor qilish"},
     "bot_description": {
         "en": "Find any song by name, recognise music from a voice message or video, read lyrics, "
               "download videos and photos from TikTok, Instagram, YouTube and more.",
@@ -567,7 +643,12 @@ TEXTS = {
               "/search <i>query</i> — find music\n"
               "/lyrics <i>song</i> — get lyrics\n"
               "/lang — change language\n"
-              "/help — this menu\n\n"
+              "/help — this menu\n"
+              "/circle — reply to a video for a round video note (or send /circle, then a video)\n"
+              "/sticker · /gif — reply to a photo/video\n"
+              "/slow · /nightcore · /bass — reply to audio for an effect\n"
+              "/qr <i>text</i> — QR code · /info — reply to media for its properties\n"
+              "/roll · /coin — just for fun\n\n"
               "<b>💬 Inline mode</b>\n"
               "In any chat type <code>{me} song name</code> and pick a track — "
               "it's sent right there, no need to leave the conversation.",
@@ -575,7 +656,12 @@ TEXTS = {
               "/search <i>запрос</i> — найти музыку\n"
               "/lyrics <i>песня</i> — текст песни\n"
               "/lang — сменить язык\n"
-              "/help — это меню\n\n"
+              "/help — это меню\n"
+              "/circle — ответьте на видео (или пришлите /circle, затем видео) — кружок\n"
+              "/sticker · /gif — ответьте на фото/видео\n"
+              "/slow · /nightcore · /bass — ответьте на аудио для эффекта\n"
+              "/qr <i>текст</i> — QR-код · /info — свойства файла ответом на медиа\n"
+              "/roll · /coin — просто для веселья\n\n"
               "<b>💬 Inline-режим</b>\n"
               "В любом чате напиши <code>{me} название песни</code> и выбери трек — "
               "он отправится прямо туда, не выходя из переписки.",
@@ -583,7 +669,12 @@ TEXTS = {
               "/search <i>so'rov</i> — musiqa qidirish\n"
               "/lyrics <i>qo'shiq</i> — qo'shiq matni\n"
               "/lang — tilni o'zgartirish\n"
-              "/help — shu menyu\n\n"
+              "/help — shu menyu\n"
+              "/circle — videoga javob (yoki avval /circle, keyin video) — dumaloq video\n"
+              "/sticker · /gif — rasm/videoga javob\n"
+              "/slow · /nightcore · /bass — audioga javob bilan effekt\n"
+              "/qr <i>matn</i> — QR kod · /info — mediaga javob bilan fayl xususiyatlari\n"
+              "/roll · /coin — shunchaki qiziq uchun\n\n"
               "<b>💬 Inline rejim</b>\n"
               "Istalgan chatda <code>{me} qo'shiq nomi</code> deb yozing va trekni tanlang — "
               "u suhbatdan chiqmasdan o'sha yerga yuboriladi.",

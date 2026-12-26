@@ -76,7 +76,9 @@ from ranking import rank_results, relevance_score, pin_exact_match
 import status as _bot_status
 from miniapp import build_miniapp_app, parse_admin_ids
 from media_probe import probe_bytes as _probe_media_bytes, sniff_kind, start_rust_download
-from circle_video import CircleError, make_circle
+from circle_video import CircleError, make_circle, make_gif
+from audio_effects import apply_effect
+from sticker import make_sticker
 
 try:
     import torch
@@ -3693,6 +3695,197 @@ def send_circle(chat_id, data, reply_to=None):
                                    timeout=UPLOAD_TIMEOUT)
 
 
+CIRCLE_WAIT_SECONDS = 5 * 60  # /circle waiting mode: how long the bot expects a video
+
+
+def _arm_circle_wait(user_id):
+    """Enter waiting mode: the NEXT video this user sends is rounded."""
+    cache_set(f"circle_wait:{user_id}", time.time())
+
+
+def _clear_circle_wait(user_id):
+    try:
+        store.delete(f"circle_wait:{user_id}")
+    except Exception:
+        pass
+
+
+def _circle_waiting(user_id):
+    """True while this user's /circle waiting window is still open."""
+    started = cache_get(f"circle_wait:{user_id}", ttl=None)
+    try:
+        return bool(started) and (time.time() - float(started)) < CIRCLE_WAIT_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
+def _consume_circle_wait(user_id):
+    """True (and clear) when a video arriving now should become a circle."""
+    waiting = _circle_waiting(user_id)
+    _clear_circle_wait(user_id)
+    return waiting
+
+
+def _reply_media(message):
+    """(file_object, kind) for the media inside a message, or (None, None).
+
+    kind ∈ photo/video/animation/audio/voice. Photos resolve to the
+    largest size; documents are classified by their MIME type."""
+    if message is None:
+        return None, None
+    if message.photo:
+        return message.photo[-1], "photo"
+    if message.video:
+        return message.video, "video"
+    if message.video_note:
+        return message.video_note, "video"
+    if message.animation:
+        return message.animation, "animation"
+    if message.audio:
+        return message.audio, "audio"
+    if message.voice:
+        return message.voice, "voice"
+    document = message.document
+    if document:
+        mime = (document.mime_type or "").lower()
+        if mime.startswith("image/"):
+            return document, "photo"
+        if mime.startswith("video/"):
+            return document, "video"
+        if mime.startswith("audio/"):
+            return document, "audio"
+    return None, None
+
+
+def _telegram_media_bytes(file_id):
+    """Bytes of a media file the bot can see (≤20 MB Bot API download cap)."""
+    return bot.download_file(bot.get_file(file_id).file_path)
+
+
+def media_info_text(data, kind_hint=None):
+    """Media info card from the header probe (media_probe) — no decoding."""
+    info = _probe_media_bytes(data)
+    kind = info.get("kind") or kind_hint or "?"
+    lines = [f"📄 <b>{t('info_media')}</b>",
+             f"{t('info_kind')}: <code>{esc(str(kind))}</code>",
+             f"{t('info_size')}: {len(data) / 1_000_000:.1f} MB"]
+    if info.get("width") and info.get("height"):
+        lines.append(f"{t('info_dimensions')}: {info['width']}×{info['height']}")
+    if info.get("duration"):
+        lines.append(f"{t('info_duration')}: {format_duration(int(info['duration']))}")
+    if info.get("frames"):
+        lines.append(f"{t('info_frames')}: {info['frames']}")
+    if info.get("bitrate"):
+        lines.append(f"{t('info_bitrate')}: {info['bitrate'] // 1000} kbps")
+    if info.get("animated"):
+        lines.append(f"🎞 {t('info_animated')}")
+    return "\n".join(lines)
+
+
+def _qr_png(text):
+    """Text/link → QR code PNG bytes (qrcode package)."""
+    import qrcode
+    buf = io.BytesIO()
+    qrcode.make(text).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def coin_flip():
+    return t("coin_heads") if random.random() < 0.5 else t("coin_tails")
+
+
+def run_audio_effect(message, effect):
+    """Reply-to-audio effects (/slow, /nightcore, /bass): process the replied
+    audio/voice/video in one ffmpeg pass and send the MP3 back."""
+    replied = message.reply_to_message
+    file_obj, kind = _reply_media(replied)
+    if file_obj is None or kind not in ("audio", "voice", "video"):
+        bot.reply_to(message, t("effect_hint"))
+        return
+    if getattr(file_obj, "file_size", 0) and file_obj.file_size > MAX_GETFILE_BYTES:
+        bot.reply_to(message, t("file_too_big_20"))
+        return
+    try:
+        data = apply_effect(_telegram_media_bytes(file_obj.file_id), effect)
+    except Exception as e:
+        log.info("audio effect %s failed (%s)", effect, type(e).__name__)
+        bot.reply_to(message, t("effect_failed"))
+        return
+    audio = io.BytesIO(data)
+    audio.name = f"{effect}.mp3"
+    with chat_action(message.chat.id, "upload_audio"):
+        bot.send_audio(message.chat.id, audio, caption=t(f"fx_{effect}"),
+                       reply_parameters=reply_params(replied.message_id),
+                       timeout=UPLOAD_TIMEOUT)
+
+
+def run_sticker(message):
+    """Reply to a photo/video with /sticker → 512×512 WebP sticker."""
+    replied = message.reply_to_message
+    file_obj, kind = _reply_media(replied)
+    if file_obj is None or kind not in ("photo", "video", "animation"):
+        bot.reply_to(message, t("sticker_hint"))
+        return
+    if getattr(file_obj, "file_size", 0) and file_obj.file_size > MAX_GETFILE_BYTES:
+        bot.reply_to(message, t("file_too_big_20"))
+        return
+    try:
+        webp = make_sticker(_telegram_media_bytes(file_obj.file_id),
+                            is_video=kind in ("video", "animation"))
+    except Exception as e:
+        log.info("sticker failed (%s)", type(e).__name__)
+        bot.reply_to(message, t("sticker_failed"))
+        return
+    buf = io.BytesIO(webp)
+    buf.name = "sticker.webp"
+    with chat_action(message.chat.id, "upload_photo"):
+        bot.send_sticker(message.chat.id, buf,
+                         reply_parameters=reply_params(replied.message_id))
+
+
+def run_gif(message):
+    """Reply to a video with /gif → looping GIF animation (first 10 s)."""
+    replied = message.reply_to_message
+    file_obj, kind = _reply_media(replied)
+    if file_obj is None or kind not in ("video", "animation", "photo"):
+        bot.reply_to(message, t("gif_hint"))
+        return
+    if getattr(file_obj, "file_size", 0) and file_obj.file_size > MAX_GETFILE_BYTES:
+        bot.reply_to(message, t("file_too_big_20"))
+        return
+    try:
+        gif = make_gif(_telegram_media_bytes(file_obj.file_id))
+    except Exception as e:
+        log.info("gif failed (%s)", type(e).__name__)
+        bot.reply_to(message, t("gif_failed"))
+        return
+    buf = io.BytesIO(gif)
+    buf.name = "clip.gif"
+    with chat_action(message.chat.id, "upload_video"):
+        bot.send_animation(message.chat.id, buf,
+                           reply_parameters=reply_params(replied.message_id),
+                           timeout=UPLOAD_TIMEOUT)
+
+
+def run_info(message):
+    """Reply to any media with /info → header-probe info card."""
+    replied = message.reply_to_message
+    file_obj, kind = _reply_media(replied)
+    if file_obj is None:
+        bot.reply_to(message, t("info_hint"))
+        return
+    if getattr(file_obj, "file_size", 0) and file_obj.file_size > MAX_GETFILE_BYTES:
+        bot.reply_to(message, t("file_too_big_20"))
+        return
+    try:
+        data = _telegram_media_bytes(file_obj.file_id)
+    except Exception as e:
+        log.info("media info download failed (%s)", type(e).__name__)
+        bot.reply_to(message, t("info_failed"))
+        return
+    bot.reply_to(message, media_info_text(data, kind_hint=kind))
+
+
 def send_circle_for_key(chat_id, key, reply_to=None):
     """'⭕ Circle' button under a sent video: reuse the file_id Telegram
     already has for that post when possible; download the post again as
@@ -3860,6 +4053,17 @@ def setup_bot_profile():
                 types.BotCommand("lyrics", t("cmd_lyrics", lang)),
                 types.BotCommand("lang", t("cmd_lang", lang)),
                 types.BotCommand("help", t("cmd_help", lang)),
+                types.BotCommand("circle", t("cmd_circle", lang)),
+                types.BotCommand("sticker", t("cmd_sticker", lang)),
+                types.BotCommand("gif", t("cmd_gif", lang)),
+                types.BotCommand("qr", t("cmd_qr", lang)),
+                types.BotCommand("info", t("cmd_info", lang)),
+                types.BotCommand("slow", t("cmd_slow", lang)),
+                types.BotCommand("nightcore", t("cmd_nightcore", lang)),
+                types.BotCommand("bass", t("cmd_bass", lang)),
+                types.BotCommand("roll", t("cmd_roll", lang)),
+                types.BotCommand("coin", t("cmd_coin", lang)),
+                types.BotCommand("cancel", t("cmd_cancel", lang)),
             ], language_code=code)
             if not (bot.get_my_description(language_code=code).description or "").strip():
                 bot.set_my_description(t("bot_description", lang), language_code=code)
@@ -3966,23 +4170,88 @@ if bot:
     @localized
     @guarded
     def cmd_circle(message):
-        """Reply to a video/animation/video-note with /circle → round video."""
+        """Reply to a video with /circle → round video now. Bare /circle arms
+        waiting mode: the NEXT video this user sends (within 5 minutes) is
+        rounded instead of going to recognition. /cancel stops waiting."""
         replied = message.reply_to_message
-        media = None
-        if replied:
-            media = replied.video or replied.animation or replied.video_note
-            if not media and replied.document and \
-                    (replied.document.mime_type or "").startswith("video/"):
-                media = replied.document
-        if not media:
-            bot.reply_to(message, t("circle_hint"))
+        file_obj, kind = _reply_media(replied)
+        if file_obj is not None and kind in ("video", "animation"):
+            try:
+                send_circle(message.chat.id, _telegram_media_bytes(file_obj.file_id),
+                            reply_to=replied.message_id)
+            except Exception as e:
+                log.info("circle conversion failed (%s)", type(e).__name__)
+                bot.reply_to(message, t("circle_failed"))
+            return
+        _arm_circle_wait(message.from_user.id)
+        bot.reply_to(message, t("circle_wait"))
+
+    @bot.message_handler(commands=["cancel"])
+    @localized
+    @guarded
+    def cmd_cancel(message):
+        _clear_circle_wait(message.from_user.id)
+        bot.reply_to(message, t("cancelled"))
+
+    @bot.message_handler(commands=["slow", "nightcore", "bass"])
+    @localized
+    @guarded
+    def cmd_effect(message):
+        effect = (message.text or "").partition(" ")[0].lstrip("/").split("@")[0].lower()
+        run_audio_effect(message, effect if effect in ("slow", "nightcore", "bass") else "slow")
+
+    @bot.message_handler(commands=["sticker"])
+    @localized
+    @guarded
+    def cmd_sticker(message):
+        run_sticker(message)
+
+    @bot.message_handler(commands=["gif"])
+    @localized
+    @guarded
+    def cmd_gif(message):
+        run_gif(message)
+
+    @bot.message_handler(commands=["info"])
+    @localized
+    @guarded
+    def cmd_info(message):
+        run_info(message)
+
+    @bot.message_handler(commands=["qr"])
+    @localized
+    @guarded
+    def cmd_qr(message):
+        text = (message.text or "").partition(" ")[2].strip()
+        if not text:
+            bot.reply_to(message, t("qr_usage"))
             return
         try:
-            data = bot.download_file(bot.get_file(media.file_id).file_path)
-            send_circle(message.chat.id, data, reply_to=replied.message_id)
+            png = _qr_png(text)
         except Exception as e:
-            log.info("circle conversion failed (%s)", type(e).__name__)
-            bot.reply_to(message, t("circle_failed"))
+            log.info("qr failed (%s)", type(e).__name__)
+            bot.reply_to(message, t("qr_failed"))
+            return
+        buf = io.BytesIO(png)
+        buf.name = "qr.png"
+        bot.send_photo(message.chat.id, buf, reply_parameters=reply_params(message.message_id),
+                       timeout=UPLOAD_TIMEOUT)
+
+    @bot.message_handler(commands=["roll"])
+    @localized
+    @guarded
+    def cmd_roll(message):
+        try:
+            bot.send_dice(message.chat.id, emoji="🎲",
+                          reply_parameters=reply_params(message.message_id))
+        except Exception:
+            bot.reply_to(message, t("roll_result", n=random.randint(1, 6)))
+
+    @bot.message_handler(commands=["coin"])
+    @localized
+    @guarded
+    def cmd_coin(message):
+        bot.reply_to(message, coin_flip())
 
     @bot.message_handler(commands=["cache"])
     @localized
@@ -3995,6 +4264,16 @@ if bot:
     @guarded
     def on_audio(message):
         media = message.audio or message.voice or message.video_note or message.video
+        # /circle waiting mode: this user's next VIDEO becomes a round video
+        # note instead of being sent to recognition (one-shot, then disarm).
+        if (message.video or message.video_note) and _consume_circle_wait(message.from_user.id):
+            try:
+                send_circle(message.chat.id, _telegram_media_bytes(media.file_id),
+                            reply_to=message.message_id)
+            except Exception as e:
+                log.info("circle conversion failed (%s)", type(e).__name__)
+                bot.reply_to(message, t("circle_failed"))
+            return
         handle_identify(message, media.file_id, media.file_unique_id, media.file_size)
 
     @bot.message_handler(
@@ -4005,6 +4284,14 @@ if bot:
     @guarded
     def on_document(message):
         d = message.document
+        if (d.mime_type or "").startswith("video/") and _consume_circle_wait(message.from_user.id):
+            try:
+                send_circle(message.chat.id, _telegram_media_bytes(d.file_id),
+                            reply_to=message.message_id)
+            except Exception as e:
+                log.info("circle conversion failed (%s)", type(e).__name__)
+                bot.reply_to(message, t("circle_failed"))
+            return
         handle_identify(message, d.file_id, d.file_unique_id, d.file_size)
 
     @bot.message_handler(content_types=["text"])

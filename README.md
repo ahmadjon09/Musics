@@ -27,9 +27,16 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
   fallback chain (page-JSON / fxtwitter / gallery-dl / m3u8) with clear error messages.
   Under a video: **🎵 Find the music** (recognises the song used in it), **🎧 Audio**
   (the sound as MP3) and **⭕ Circle** (round video note; also `/circle` as a reply to
-  any video). A direct media link is fetched before anything else, and a playlist link
-  always resolves to a single video. Powered by a self-hosted
-  [cobalt](https://github.com/imputnet/cobalt) instance, with yt-dlp as a fallback
+  any video — or bare `/circle` to enter waiting mode: the next video you send within
+  5 minutes comes back rounded, `/cancel` to stop). A direct media link is fetched
+  before anything else, and a playlist link always resolves to a single video.
+  Powered by a self-hosted [cobalt](https://github.com/imputnet/cobalt) instance,
+  with yt-dlp as a fallback
+- 🧰 **Cool tools** (reply-to-media commands): `/sticker` — photo/video → 512×512
+  WebP sticker; `/gif` — video → looping GIF; `/slow` · `/nightcore` · `/bass` —
+  audio effects (slowed+reverb / nightcore / bass boost) on a replied audio/voice/
+  video; `/info` — media properties from the header probe; plus `/qr <text>`,
+  `/roll` and `/coin` for fun (`audio_effects.py`, `sticker.py`)
 - 🌐 **Uzbek, Russian and English** — picked automatically from the user's Telegram language;
   anyone else chooses on /start, and `/lang` (or the 🌐 button in /help) switches any time.
   Texts live in `i18n.py`
