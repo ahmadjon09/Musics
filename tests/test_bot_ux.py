@@ -300,7 +300,6 @@ class RichHelpTests(unittest.TestCase):
 
     def test_private_chat_rich_message_has_buttons_inside(self):
         with patch.object(app, "bot", self.bot), \
-             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"), \
              patch.object(app, "is_admin", lambda uid: False):
             msg = app.send_rich_help(123, user_id=1)
             self.assertTrue(bool(msg))
@@ -312,28 +311,27 @@ class RichHelpTests(unittest.TestCase):
             self.assertIn('<tg-button type="switch_inline_query_current_chat">', html_arg)
             self.assertIn('<tg-button type="switch_inline_query" query="">', html_arg)
             self.assertIn('<tg-button type="callback_data" data="langmenu">', html_arg)
-            self.assertIn('<tg-button type="web_app" style="success" url="https://miniapp.example.com/miniapp">', html_arg)
+            self.assertNotIn('<tg-button type="web_app"', html_arg)  # Mini App removed
             self.assertEqual(self.bot.send_message.call_count, 0)
 
     def test_rich_html_keeps_no_newlines(self):
-        with patch.object(app, "bot", self.bot), \
-             patch.object(app, "WEBAPP_URL", ""):
+        with patch.object(app, "bot", self.bot):
             html_arg = app.help_rich_html(1)
             self.assertNotIn("\n", html_arg)
             self.assertIn("<br>", html_arg)
             self.assertIn('<blockquote expandable>', html_arg)
 
-    def test_admin_gets_admin_panel_url_and_text(self):
+    def test_admin_gets_no_miniapp_button(self):
+        # The Mini App was removed: admins use the in-bot /admin panel,
+        # and rich help carries no web_app button for anyone.
         with patch.object(app, "bot", self.bot), \
-             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"), \
              patch.object(app, "is_admin", lambda uid: True):
             html_arg = app.help_rich_html(user_id=7)
-            self.assertIn('url="https://miniapp.example.com/miniapp/#admin"', html_arg)
-            self.assertIn('📊 Open Admin Panel', html_arg)
+            self.assertNotIn('<tg-button type="web_app"', html_arg)
+            self.assertNotIn("#admin", html_arg)
 
     def test_non_private_chat_never_touches_rich(self):
-        with patch.object(app, "bot", self.bot), \
-             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"):
+        with patch.object(app, "bot", self.bot):
             self.assertFalse(app.send_rich_help(-100123, user_id=1))
             self.bot.send_rich_message.assert_not_called()
             self.bot.send_message.assert_not_called()
@@ -342,8 +340,7 @@ class RichHelpTests(unittest.TestCase):
         failing = Mock()
         failing.send_rich_message.side_effect = Exception("400 bad html")
         failing.send_message.return_value = _msg(8)
-        with patch.object(app, "bot", failing), \
-             patch.object(app, "WEBAPP_URL", "https://miniapp.example.com/miniapp/"):
+        with patch.object(app, "bot", failing):
             self.assertFalse(app.send_rich_help(123, user_id=1))
             app.send_classic_help(123)
             failing.send_rich_message.assert_called_once()
@@ -360,8 +357,7 @@ class RichHelpTests(unittest.TestCase):
             self.assertNotIn("web_app", str(kb.to_dict()))
 
     def test_webapp_button_absent_when_url_unset(self):
-        with patch.object(app, "bot", self.bot), \
-             patch.object(app, "WEBAPP_URL", ""):
+        with patch.object(app, "bot", self.bot):
             html_arg = app.help_rich_html(user_id=1)
             self.assertNotIn("<tg-button type=\"web_app\"", html_arg)
             self.assertIn('<tg-button-row align="center">', html_arg)

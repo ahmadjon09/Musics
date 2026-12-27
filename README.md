@@ -87,8 +87,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `DB_FILE` | no | Path of the SQLite cache database — the **only** storage backend (Neon/Postgres was removed). Defaults to `/data/musics/cache.db` when `/data` exists, i.e. inside the mounted **HF Bucket** `hf://buckets/ahmadjon09/musik-bot`, otherwise `cache.db` next to `app.py`. A legacy `CACHE_FILE=*.json` value is mapped to a sibling `.db` file and migrated once. |
 | `YOUTUBE_MUSIC_SEARCH` | no | `1` (default): YouTube results are searched on `music.youtube.com` first (songs only) and ranked so official music releases (Topic/VEVO channels, "official audio/video", lyrics) come first; plain web search is the fallback. Set `0` to search the web directly. |
 | `TG_READ_TIMEOUT` | no | Read timeout in seconds for Telegram Bot API calls (default `25`). pyTelegramBotAPI retries transient errors (`RETRY_ON_ERROR`) 3 times; file uploads use `UPLOAD_TIMEOUT=180` s so a 50 MB file is never cut off mid-transfer. |
-| `ADMIN_IDS` | no | Comma/space separated Telegram user IDs (e.g. `123456789,987654321`) allowed to use the **Admin Panel** in the Mini App: status, logs, broadcast, cache clear, maintenance toggle. Unset = no admin. Keep this private. |
-| `WEBAPP_URL` | no | Public HTTPS URL of the Mini App (e.g. `https://<you>.hf.space/miniapp/`). Set together with `ADMIN_IDS` for the full experience; the bot menu button opens the Mini App automatically when this is set. |
+| `ADMIN_IDS` | no | Comma/space separated Telegram user IDs (e.g. `123456789,987654321`) allowed to use the in-bot **`/admin`** panel: status, extra-bot management (add/remove/reconnect webhooks), plus maintenance gating. Unset = no admin. Keep this private. |
 | `WEBHOOK_PUBLIC_URL` | no | Public base URL for extra-bot webhooks (`https://<you>.hf.space`). Optional: on HF Spaces it is derived from `SPACE_ID` automatically. Required only for the `/admin` "Add bot" flow to register webhooks. |
 | `GALLERY_DL_COOKIE_FILE` | no | Optional path to a private Netscape cookie jar used by gallery-dl (Facebook photo posts and the Bluesky/Tumblr/Reddit/Imgur/Mastodon fallback; same format/secret rules as `YTDLP_COOKIE_FILE`). Falls back to `YTDLP_COOKIE_FILE` when unset. Not required for public posts. |
 
@@ -251,41 +250,16 @@ the same std-only Rust binary lives in `rust_core/` (built by the
 downloads it once to `/data/bin/` on first run, Python fallback otherwise). No full
 decode or ffprobe spawn is needed for the common cases.
 
-### Mini App & Admin Panel
+### Admin Panel (`/admin`)
 
-A mobile-first Mini App is mounted at `/miniapp/` (served by the same Gradio Space, no separate
-hosting). It is the bot's rich interface and its admin dashboard.
-
-- **Music player** — search (SoundCloud + YouTube), tap to play, play / pause / next / prev,
-  a seek bar with elapsed/total time, artwork + metadata, and a history view. Playback streams
-  from the authenticated backend (single-range aware, so seeks work).
-- **Library / history** — recently used tracks, cached `file_id`s and straight playback.
-- **Admin panel** — restricted to the configured `ADMIN_IDS` (Telegram user IDs, comma/space
-  separated, e.g. `123456789,987654321`). Shows live server status (uptime, CPU, memory, threads,
-  active jobs, queue), searches/downloads/errors over time, cache stats and a rolling log tail,
-  plus operational controls: broadcast to all chats, clear the search cache (or the whole cache,
-  with confirmation) and toggle **maintenance mode**.
-- **Maintenance mode** — when enabled, the bot replies with a hold message to every user who is
-  not an admin; admins keep full access (including the toggle that disables it).
-- **Authentication** — every `/api/*` route requires Telegram `initData` (the signature Telegram
-  gives the Mini App), verified server-side with the bot token. Static pages and `/health` are
-  public. Admin routes also re-check the user ID against `ADMIN_IDS`. `ADMIN_IDS` is never
-  exposed to clients; a non-admin user's requests return `403`.
-- **Menu button** — when `WEBAPP_URL` is set, the bot's default menu button opens the Mini App
-  (the URL must be registered with BotFather to be honoured, see below).
-
-**Registration (BotFather):**
-1. `/newapp` (or *Bot → Bot Settings → Menu Button → Web App*) — register the Mini App with the
-   public URL, e.g. `https://<you>.hf.space/miniapp/`.
-2. Set `WEBAPP_URL` to that URL and `ADMIN_IDS` to the comma/space-separated user IDs of the
-   admins. Restart. The menu button now launches the Mini App automatically.
-
-The bot never serves `ADMIN_IDS`, the bot token, or track auth tokens to any client.
-
-**Mini App button** — after a successful track/media download, the bot sends a small message
-with a Web App button that opens the Mini App player (private chats only — Telegram rejects
-Web App buttons in groups). Users who are in `ADMIN_IDS` get the Admin Panel button instead,
-which opens the Mini App directly on the Dashboard tab.
+Admins (`ADMIN_IDS`) open the panel with the in-bot `/admin` command (silent for everyone
+else): live status (bots, Cobalt, cache, media engines), the connected-bots list with
+remove buttons, webhook diagnostics straight from Telegram `getWebhookInfo` (registered
+URL, pending updates, last delivery error) with a **Reconnect** button, and **Add bot** —
+paste another bot's token in chat and it gets the full main-bot feature set over the shared
+webhook receiver at `/tgw/<bot_id>` (see *Many bots, one server* above). **Maintenance
+mode** lives in the same admin surface: when enabled, the bot replies with a hold message
+to every user who is not an admin; admins keep full access.
 
 **Modern Telegram UX** (Telegram Bot API):
 - **Streaming drafts** (Bot API 10.1) — the recognition flow streams animated **rich message
@@ -297,7 +271,7 @@ which opens the Mini App directly on the Dashboard tab.
   plain-text format.
 - **Rich `/help` message** (Bot API 10.3) — in private chats, `/help` is sent as a rich
   message with buttons inside the message body (try inline search, share the bot, language,
-  and the Mini App / Admin Panel button), instead of a reply keyboard. In groups/channels, or
+  instead of a reply keyboard. In groups/channels, or
   if Telegram rejects the rich send, the bot falls back to the classic keyboard-message help.
 - **Parallel search** — when the bot recognizes a song (audio/voice/video), the track search
   starts in the background the moment Shazam succeeds, so the cover card and the search run

@@ -273,7 +273,7 @@ class WebhookDiagnosticsTests(unittest.TestCase):
 
 
 class ParentAppTests(unittest.TestCase):
-    """The served app is built by us now (webhook + miniapp first,
+    """The served app is built by us now (webhook first,
     Gradio last) — mounts onto a launched demo.app proved unreliable
     on the Space (Telegram saw 405 / no delivery at all)."""
 
