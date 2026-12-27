@@ -493,6 +493,61 @@ TEXTS = {
         "ru": "✅ Подключён @{username} (id {bot_id}) через вебхук — теперь он зеркалит главного бота.",
         "uz": "✅ @{username} (id {bot_id}) webhook orqali ulandi — endi u asosiy botning to'liq nusxasi.",
     },
+    "adm_wh_bot_header": {
+        "en": "🤖 @{username} (id {bot_id})",
+        "ru": "🤖 @{username} (id {bot_id})",
+        "uz": "🤖 @{username} (id {bot_id})",
+    },
+    "adm_wh_down": {
+        "en": "⚠️ Registered, but the bot process is not running here (restart pending?).",
+        "ru": "⚠️ Зарегистрирован, но процесс бота здесь не запущен (ожидается перезапуск?).",
+        "uz": "⚠️ Ro'yxatda bor, lekin bot jarayoni bu yerda ishlamayapti (qayta ishga tushish kutilmoqda?).",
+    },
+    "adm_wh_url": {
+        "en": "Webhook: <code>{url}</code>",
+        "ru": "Вебхук: <code>{url}</code>",
+        "uz": "Webhook: <code>{url}</code>",
+    },
+    "adm_wh_mismatch": {
+        "en": "⚠️ Expected: <code>{url}</code>",
+        "ru": "⚠️ Ожидается: <code>{url}</code>",
+        "uz": "⚠️ Kutilgan manzil: <code>{url}</code>",
+    },
+    "adm_wh_pending": {
+        "en": "Pending updates: {n}",
+        "ru": "Ожидающие обновления: {n}",
+        "uz": "Kutilayotgan yangilanishlar: {n}",
+    },
+    "adm_wh_error": {
+        "en": "Last delivery error: {error} ({date})",
+        "ru": "Последняя ошибка доставки: {error} ({date})",
+        "uz": "Oxirgi yetkazish xatosi: {error} ({date})",
+    },
+    "adm_wh_delivery_ok": {
+        "en": "Delivery: no errors ✅",
+        "ru": "Доставка: без ошибок ✅",
+        "uz": "Yetkazish: xatosiz ✅",
+    },
+    "adm_wh_check_failed": {
+        "en": "getWebhookInfo failed ({error})",
+        "ru": "getWebhookInfo не удался ({error})",
+        "uz": "getWebhookInfo ishlamadi ({error})",
+    },
+    "adm_wh_reconnect": {
+        "en": "🔁 Reconnect @{username}",
+        "ru": "🔁 Переподключить @{username}",
+        "uz": "🔁 Qayta ulash @{username}",
+    },
+    "adm_wh_refresh": {
+        "en": "🔄 Refresh",
+        "ru": "🔄 Обновить",
+        "uz": "🔄 Yangilash",
+    },
+    "adm_wh_reconnected": {
+        "en": "✅ Webhook re-set for @{username} — Telegram will retry pending updates.",
+        "ru": "✅ Вебхук заново установлен для @{username} — Telegram повторит ожидающие обновления.",
+        "uz": "✅ @{username} uchun webhook qayta o'rnatildi — Telegram kutilayotgan yangilanishlarni qayta yuboradi.",
+    },
     "adm_removed": {
         "en": "🗑 Disconnected @{username} (webhook removed, token forgotten).",
         "ru": "🗑 Отключён @{username} (вебхук снят, токен забыт).",
