@@ -206,5 +206,71 @@ class AdminTokenFlowTests(unittest.TestCase):
         self.assertIn("Cobalt", text)
 
 
+class WebhookBaseTests(unittest.TestCase):
+    def test_space_id_derivation_takes_last_two_segments(self):
+        import os
+        with patch.object(app, "WEBHOOK_PUBLIC_URL", ""), \
+                patch.dict(os.environ, {"SPACE_ID": "owner/my_space_name"}):
+            self.assertEqual(app._webhook_base(), "https://owner-my-space-name.hf.space")
+        with patch.object(app, "WEBHOOK_PUBLIC_URL", ""), \
+                patch.dict(os.environ, {"SPACE_ID": "spaces/owner/name"}):
+            self.assertEqual(app._webhook_base(), "https://owner-name.hf.space")
+
+    def test_explicit_public_url_wins(self):
+        with patch.object(app, "WEBHOOK_PUBLIC_URL", "https://custom.example"):
+            self.assertEqual(app._webhook_base(), "https://custom.example")
+
+
+class WebhookHealthTests(unittest.TestCase):
+    def tearDown(self):
+        app._MULTIBOTS.clear()
+        app._EXTRA_BOTS.clear()
+
+    @staticmethod
+    def _get(bot_id):
+        return SimpleNamespace(path_params={"bot_id": bot_id})
+
+    def test_known_bot_200_unknown_404(self):
+        app._MULTIBOTS[777] = {"username": "newbot"}
+        resp = asyncio.run(app._webhook_health(self._get("777")))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"newbot", resp.body)
+        resp = asyncio.run(app._webhook_health(self._get("999")))
+        self.assertEqual(resp.status_code, 404)
+
+
+class WebhookDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        app._MULTIBOTS.clear()
+        app._EXTRA_BOTS.clear()
+        self.instance = _fake_instance()
+        app._MULTIBOTS[777] = {"token": "t", "username": "newbot",
+                               "secret": "s3cr3t", "added_by": 1, "ts": 1}
+        app._EXTRA_BOTS[777] = self.instance
+
+    def tearDown(self):
+        app._MULTIBOTS.clear()
+        app._EXTRA_BOTS.clear()
+
+    def test_info_text_shows_telegram_side_error_and_pending(self):
+        self.instance.get_webhook_info.return_value = SimpleNamespace(
+            url="https://space.example/tgw/777", pending_update_count=5,
+            last_error_message="Wrong response from the webhook: 502",
+            last_error_date=1798000000)
+        with patch.object(app, "_webhook_url", return_value="https://space.example/tgw/777"):
+            text = app._webhook_info_text()
+        self.assertIn("502", text)
+        self.assertIn("5", text)
+        self.assertIn("newbot", text)
+
+    def test_reassert_resets_webhook_with_stored_secret(self):
+        with patch.object(app, "_webhook_url", return_value="https://space.example/tgw/777"):
+            self.assertTrue(app._reassert_webhook(777))
+        kwargs = self.instance.set_webhook.call_args.kwargs
+        self.assertEqual(kwargs["secret_token"], "s3cr3t")
+        self.assertFalse(kwargs["drop_pending_updates"])
+        self.assertFalse(app._reassert_webhook(999))
+
+
 if __name__ == "__main__":
     unittest.main()

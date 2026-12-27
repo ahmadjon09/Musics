@@ -66,7 +66,7 @@ from shazamio import Shazam
 from telebot import apihelper, types
 
 from starlette.applications import Starlette
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from db import open_store, migrate_legacy_json, read_legacy_json
@@ -4874,6 +4874,9 @@ def _register_handlers(real_bot):
         if kind == "delbot":
             _admin_remove_bot_callback(call, chat_id, message_id, value)
             return
+        if kind == "rebot":
+            _admin_reconnect_bot_callback(call, chat_id, message_id, value)
+            return
         if kind == "lang" and value in LANGS:
             cache_set(f"lang:{call.from_user.id}", value)
             set_lang(value)
@@ -4980,9 +4983,12 @@ def _webhook_base():
     """Public base URL for webhook registration (no trailing slash)."""
     if WEBHOOK_PUBLIC_URL:
         return WEBHOOK_PUBLIC_URL
-    space_id = os.getenv("SPACE_ID", "").strip()  # HF Spaces: "namespace/name"
-    if "/" in space_id:
-        sub = space_id.replace("/", "-").replace("_", "-").lower()
+    # HF Spaces: SPACE_ID is "namespace/name" and the public host is
+    # "namespace-name.hf.space" (underscores become hyphens). Take the LAST
+    # two segments so any prefix variant still derives the canonical host.
+    parts = [p for p in os.getenv("SPACE_ID", "").strip().split("/") if p]
+    if len(parts) >= 2:
+        sub = f"{parts[-2]}-{parts[-1]}".replace("_", "-").lower()
         return f"https://{sub}.hf.space"
     return ""
 
@@ -5054,6 +5060,15 @@ def register_extra_bot(token, added_by=0):
     _save_multibots()
     _INST_USERNAMES[id(instance)] = me.username
     setup_bot_profile(instance)  # same commands/descriptions as the main bot
+    # Verify Telegram actually stored OUR url (set_webhook accepts any URL —
+    # a wrong host would fail silently at delivery time, so surface it here).
+    try:
+        info = instance.get_webhook_info()
+        if (getattr(info, "url", "") or "") != _webhook_url(bot_id):
+            log.warning("extra bot @%s webhook_info url mismatch: registered=%r",
+                        me.username, getattr(info, "url", ""))
+    except Exception as e:
+        log.info("extra bot %s webhook_info check failed (%s)", bot_id, type(e).__name__)
     log.info("extra bot @%s (%s) connected via webhook", me.username, bot_id)
     return bot_id, me.username
 
@@ -5089,12 +5104,14 @@ def _restore_extra_bots():
             instance = _make_extra_bot(entry["token"])
             me = instance.get_me()
             _register_handlers(instance)
+            # Serve the endpoint FIRST, assert the webhook second: a Telegram
+            # hiccup during set_webhook must not leave the bot answering 404.
+            with _MULTIBOTS_LOCK:
+                _EXTRA_BOTS[bot_id] = instance
             instance.set_webhook(url=_webhook_url(bot_id), secret_token=entry["secret"],
                                  drop_pending_updates=False, max_connections=40,
                                  allowed_updates=_MULTIBOT_ALLOWED_UPDATES)
             entry["username"] = me.username
-            with _MULTIBOTS_LOCK:
-                _EXTRA_BOTS[bot_id] = instance
             _INST_USERNAMES[id(instance)] = me.username
             log.info("restored extra bot @%s (%s)", me.username, bot_id)
         except Exception as e:
@@ -5138,9 +5155,41 @@ async def _webhook_endpoint(request):
     return Response(status_code=200)
 
 
+async def _webhook_health(request):
+    """GET /tgw/<bot_id> — browser-checkable reachability probe for admins
+    (Telegram itself only ever POSTs). 200 when the bot is registered here."""
+    try:
+        bot_id = int(request.path_params["bot_id"])
+    except (KeyError, TypeError, ValueError):
+        return JSONResponse({"ok": False}, status_code=404)
+    with _MULTIBOTS_LOCK:
+        entry = _MULTIBOTS.get(bot_id)
+    if entry is None:
+        return JSONResponse({"ok": False}, status_code=404)
+    return JSONResponse({"ok": True, "bot": entry.get("username")})
+
+
+def _reassert_webhook(bot_id):
+    """Re-set one extra bot's webhook with its stored secret (idempotent).
+    Used by the admin panel's Reconnect button when Telegram-side delivery
+    reports errors. Returns False for unknown bots / missing instances."""
+    with _MULTIBOTS_LOCK:
+        entry = _MULTIBOTS.get(bot_id)
+        instance = _EXTRA_BOTS.get(bot_id)
+    if entry is None or instance is None:
+        return False
+    instance.set_webhook(url=_webhook_url(bot_id), secret_token=entry.get("secret", ""),
+                         drop_pending_updates=False, max_connections=40,
+                         allowed_updates=_MULTIBOT_ALLOWED_UPDATES)
+    return True
+
+
 def build_webhook_app():
     """One shared Starlette app serving every extra bot at /tgw/<bot_id>."""
-    return Starlette(routes=[Route("/{bot_id}", _webhook_endpoint, methods=["POST"])])
+    return Starlette(routes=[
+        Route("/{bot_id}", _webhook_endpoint, methods=["POST"]),
+        Route("/{bot_id}", _webhook_health, methods=["GET"]),
+    ])
 
 
 # ---------- in-chat admin panel (/admin) ----------
@@ -5195,9 +5244,60 @@ def _bots_list_keyboard():
     return kb
 
 
+def _fmt_epoch(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
+    except Exception:
+        return "?"
+
+
 def _webhook_info_text():
+    """Webhook view with LIVE Telegram-side diagnostics per extra bot:
+    the URL Telegram actually stored, its pending-update backlog and the
+    last delivery error — the things that explain 'connected but silent'."""
     base = _webhook_base()
-    return t("adm_webhook_on", url=base) if base else t("adm_webhook_off")
+    lines = [t("adm_webhook_on", url=base) if base else t("adm_webhook_off")]
+    with _MULTIBOTS_LOCK:
+        entries = sorted(_MULTIBOTS.items())
+        instances = dict(_EXTRA_BOTS)
+    for bot_id, entry in entries:
+        lines.append("")
+        lines.append(t("adm_wh_bot_header", username=entry.get("username") or "?", bot_id=bot_id))
+        instance = instances.get(bot_id)
+        if instance is None:
+            lines.append(t("adm_wh_down"))
+            continue
+        try:
+            info = instance.get_webhook_info()
+        except Exception as e:
+            lines.append(t("adm_wh_check_failed", error=type(e).__name__))
+            continue
+        actual = getattr(info, "url", "") or ""
+        expected = _webhook_url(bot_id)
+        lines.append(t("adm_wh_url", url=actual or "—"))
+        if expected and actual != expected:
+            lines.append(t("adm_wh_mismatch", url=expected))
+        lines.append(t("adm_wh_pending", n=getattr(info, "pending_update_count", 0)))
+        err = getattr(info, "last_error_message", None)
+        if err:
+            lines.append(t("adm_wh_error", error=err,
+                           date=_fmt_epoch(getattr(info, "last_error_date", None))))
+        else:
+            lines.append(t("adm_wh_delivery_ok"))
+    return "\n".join(lines)
+
+
+def _webhook_keyboard():
+    kb = types.InlineKeyboardMarkup()
+    with _MULTIBOTS_LOCK:
+        entries = sorted(_MULTIBOTS.items())
+    for bot_id, entry in entries:
+        kb.row(types.InlineKeyboardButton(
+            t("adm_wh_reconnect", username=entry.get("username") or str(bot_id)),
+            callback_data=f"rebot:{bot_id}"))
+    kb.row(types.InlineKeyboardButton(t("adm_wh_refresh"), callback_data="adm:webhook"),
+           types.InlineKeyboardButton(t("adm_back"), callback_data="adm:menu"))
+    return kb
 
 
 def _admin_panel_callback(call, chat_id, message_id, value):
@@ -5211,7 +5311,7 @@ def _admin_panel_callback(call, chat_id, message_id, value):
     elif value == "bots":
         text, markup = _bots_list_text(), _bots_list_keyboard()
     elif value == "webhook":
-        text, markup = _webhook_info_text(), _admin_panel_keyboard()
+        text, markup = _webhook_info_text(), _webhook_keyboard()
     else:
         text, markup = _admin_panel_text(), _admin_panel_keyboard()
     try:
@@ -5234,6 +5334,29 @@ def _admin_remove_bot_callback(call, chat_id, message_id, value):
     try:
         bot.edit_message_text(f"{status}\n\n{_bots_list_text()}", chat_id, message_id,
                               reply_markup=_bots_list_keyboard(),
+                              link_preview_options=NO_PREVIEW)
+    except Exception:
+        pass
+
+
+def _admin_reconnect_bot_callback(call, chat_id, message_id, value):
+    if not is_admin(call.from_user.id):
+        return
+    try:
+        bot_id = int(value)
+    except (TypeError, ValueError):
+        return
+    with _MULTIBOTS_LOCK:
+        username = (_MULTIBOTS.get(bot_id) or {}).get("username") or str(bot_id)
+    try:
+        ok = _reassert_webhook(bot_id)
+    except Exception as e:
+        log.info("webhook reassert failed (%s)", type(e).__name__)
+        ok = False
+    status = t("adm_wh_reconnected", username=username) if ok else t("adm_not_found")
+    try:
+        bot.edit_message_text(f"{status}\n\n{_webhook_info_text()}", chat_id, message_id,
+                              reply_markup=_webhook_keyboard(),
                               link_preview_options=NO_PREVIEW)
     except Exception:
         pass
@@ -5263,7 +5386,8 @@ def _consume_add_bot_token(message):
     except ValueError as e:
         bot.send_message(chat_id, str(e), link_preview_options=NO_PREVIEW)
         return True
-    bot.send_message(chat_id, t("adm_added", username=username, bot_id=bot_id),
+    bot.send_message(chat_id, t("adm_added", username=username, bot_id=bot_id)
+                     + "\n" + t("adm_wh_url", url=_webhook_url(bot_id)),
                      reply_markup=_admin_panel_keyboard(), link_preview_options=NO_PREVIEW)
     return True
 
