@@ -284,6 +284,8 @@ class SourceFallbackWiringTests(unittest.TestCase):
         "_pinterest_photo": _named("_pinterest_photo"),
         "_x_video_fallback": _named("_x_video_fallback"),
         "_x_photo_fallback": _named("_x_photo_fallback"),
+        "_x_media_fallback": _named("_x_media_fallback"),
+        "_x_gallery_fallback": _named("_x_gallery_fallback"),
         "_facebook_photo_fallback": _named("_facebook_photo_fallback"),
         "_facebook_video_fallback": _named("_facebook_video_fallback"),
         "_instagram_story_fallback": _named("_instagram_story_fallback"),
@@ -301,9 +303,9 @@ class SourceFallbackWiringTests(unittest.TestCase):
         self.assertEqual(self._names("https://pin.it/abc"),
                          ["_pinterest_video_fallback", "_pinterest_photo"])
 
-    def test_x_gets_video_then_photo(self):
+    def test_x_gets_unified_media_then_gallery(self):
         self.assertEqual(self._names("https://x.com/u/status/1"),
-                         ["_x_video_fallback", "_x_photo_fallback"])
+                         ["_x_media_fallback", "_x_gallery_fallback"])
 
     def test_facebook_post_and_reel_routes(self):
         self.assertEqual(self._names("https://facebook.com/user/posts/1"),

@@ -1,24 +1,35 @@
 """X.com (Twitter) media support.
 
-The bot previously relied on cobalt alone for X posts, which means:
-  * video posts went through cobalt (best-effort, "may not be 100% reliable")
-  * photo posts failed outright — yt-dlp's Twitter extractor deliberately
-    raises "No video could be found in this tweet" for photo-only posts.
+Download routes for X in 2026-12, in the order the bot tries them:
+  1. cobalt picker/tunnel (when a cobalt instance is configured)
+  2. yt-dlp's twitter extractor (guest GraphQL; drops photo media by design)
+  3. ``x_media_entries`` below — the fxtwitter status APIs + VxTwitter
+  4. gallery-dl's twitter extractor (only with a configured cookie jar)
+
+Why the status APIs matter: X's own syndication endpoint
+(cdn.syndication.twimg.com) now answers 403 to everyone, yt-dlp falls back
+to it whenever its GraphQL route is blocked, and yt-dlp never returns
+photo attachments at all. The public mirror APIs are the reliable source
+for the full attachment list, in post order:
+  * FxTwitter v2 (``api.fxtwitter.com/2/status/<id>``) — ``media.all``
+    mixes photos/videos/GIFs in order, videos carry every mp4 variant
+    with bitrates; the legacy ``/status/<id>`` shape (``tweet.media``)
+    is still accepted.
+  * VxTwitter (``api.vxtwitter.com/status/<id>``) — still resolves some
+    age-gated posts FxTwitter now answers 404/401 to; single best mp4
+    per video instead of a variant list.
 
 This module adds:
   * ``is_x_url`` — tweet/status/post detection (x.com, twitter.com, mobile
     and www subdomains)
   * ``x_format()`` — a format string tuned for X's HLS/MP4 variant mix,
     preferring the highest-bitrate direct MP4 ≤720p for Telegram
-  * ``x_media_variants`` — best-bitrate MP4 variants of a tweet's video AND
-    its GIF (``media.gif``; X stores GIFs as silent MP4s) via the public
-    fxtwitter API, used when yt-dlp finds no formats (fallback only)
-  * ``x_photo_urls_fx`` — the tweet's photos in order via fxtwitter
-    (``media.photos``, full-size) — the reliable multi-photo carousel path
+  * ``x_media_entries`` — ordered attachments (photo/video/gif) from the
+    mirror APIs above; the one reader the app fallback uses
+  * ``x_media_variants`` / ``x_photo_urls_fx`` — compat views over the
+    entries (best-first video variants / ordered full-size photos)
   * ``x_photo_urls`` — best-effort photos for photo-only posts (oEmbed
-    thumbnail + the status page's pbs.twimg.com image URLs), used only as a
-    fallback when no video can be extracted. This is explicitly *best
-    effort*: cobalt remains the primary route for X media.
+    thumbnail + the status page's pbs.twimg.com image URLs), last resort
 """
 
 import logging
@@ -72,90 +83,204 @@ def x_format_sort():
     return ["res", "vbr", "proto:http", "-proto:m3u8"]
 
 
-# Public fxtwitter API: JSON with every video variant + its bitrate.
+_API_UA = {"User-Agent": "Mozilla/5.0 (compatible; MusicsBot/1.0)"}
+# Mirror status APIs, best (richest payload) first. Both are public,
+# keyless and rate-limited per IP rather than authenticated.
+_FXTWITTER_V2_API = "https://api.fxtwitter.com/2/status/{tweet_id}"
 _FXTWITTER_API = "https://api.fxtwitter.com/status/{tweet_id}"
+_VXTWITTER_API = "https://api.vxtwitter.com/status/{tweet_id}"
+
+
+def _fetch_json(api_fmt, tid, session, timeout):
+    """One mirror-API GET → parsed JSON dict, or {} on any failure."""
+    try:
+        resp = (session or requests.Session()).get(
+            api_fmt.format(tweet_id=tid), headers=_API_UA, timeout=timeout)
+        return resp.json() or {}
+    except Exception as e:
+        log.info("X mirror API failed (%s)", type(e).__name__)
+        return {}
 
 
 def _fxtwitter_status(url, session=None, timeout=(8, 15)):
-    """Raw fxtwitter status payload (``{"tweet": {...}}``) or ``{}``.
-
-    Shared by the video-variant and photo readers. Bounded and
-    best-effort: any failure logs and returns ``{}``.
-    """
+    """Normalized fxtwitter status object (v2 ``status`` or legacy
+    ``tweet``), or ``{}``. Bounded and best-effort: any failure logs and
+    returns ``{}`` so the caller can move on to VxTwitter."""
     tid = tweet_id(url)
     if not tid:
         return {}
+    for fmt in (_FXTWITTER_V2_API, _FXTWITTER_API):
+        data = _fetch_json(fmt, tid, session, timeout)
+        status = data.get("status") or data.get("tweet")
+        if isinstance(status, dict) and status:
+            return status
+    return {}
+
+
+def _orig_photo(url):
+    """Full-size pbs.twimg.com URL (append ``name=orig`` when sizeless)."""
+    if url and "pbs.twimg.com" in url and "name=" not in url:
+        return url + ("&" if "?" in url else "?") + "name=orig"
+    return url
+
+
+def _int_bitrate(value):
     try:
-        resp = (session or requests.Session()).get(
-            _FXTWITTER_API.format(tweet_id=tid),
-            headers={"User-Agent": "Mozilla/5.0 (compatible; MusicsBot/1.0)"},
-            timeout=timeout)
-        return resp.json() or {}
-    except Exception as e:
-        log.info("fxtwitter API failed (%s)", type(e).__name__)
-        return {}
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _v2_variants(item):
+    """Best-first mp4 variants of a v2 media item (m3u8 entries skipped)."""
+    out = []
+    for fmt in item.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        if (fmt.get("container") or "").lower() == "m3u8":
+            continue
+        url = fmt.get("url")
+        if url and ".mp4" in url:
+            out.append({"url": url, "bitrate": _int_bitrate(fmt.get("bitrate"))})
+    if not out and item.get("url") and ".mp4" in item["url"]:
+        out.append({"url": item["url"], "bitrate": 0})
+    out.sort(key=lambda v: v["bitrate"], reverse=True)
+    return out
+
+
+def _legacy_variants(section):
+    """Best-first mp4 variants of a legacy media.video/gif section."""
+    out = []
+    for variant in (section or {}).get("variants") or []:
+        if not isinstance(variant, dict):
+            continue
+        ctype = (variant.get("content_type") or variant.get("type") or "")
+        if ctype.split(";")[0].strip().lower() not in ("video/mp4", ""):
+            continue
+        url = variant.get("url")
+        if url and ".mp4" in url:
+            out.append({"url": url, "bitrate": _int_bitrate(variant.get("bitrate"))})
+    if not out and (section or {}).get("url"):
+        out.append({"url": section["url"], "bitrate": 0})
+    out.sort(key=lambda v: v["bitrate"], reverse=True)
+    return out
+
+
+def _photo_url_of(item):
+    if not isinstance(item, dict):
+        return None
+    return item.get("url") or ((item.get("formats") or {}).get("jpeg"))
+
+
+def _entries_from_fx(status):
+    """Ordered attachments from an fxtwitter status (v2 or legacy shape).
+
+    Each entry: ``{"kind": "photo"|"video"|"gif", "url": best direct url,
+    "variants": [{"url", "bitrate"}...] best-first}`` (photos: no variants).
+    """
+    media = (status or {}).get("media") or {}
+    entries = []
+    all_items = media.get("all")
+    if isinstance(all_items, list) and all_items:
+        for item in all_items:
+            if not isinstance(item, dict):
+                continue
+            itype = (item.get("type") or "").lower()
+            if itype in ("photo", "image"):
+                url = _photo_url_of(item)
+                if url:
+                    entries.append({"kind": "photo", "url": _orig_photo(url), "variants": []})
+            elif itype in ("video", "gif", "animated_gif"):
+                variants = _v2_variants(item)
+                if variants:
+                    entries.append({
+                        "kind": "gif" if itype in ("gif", "animated_gif") else "video",
+                        "url": variants[0]["url"], "variants": variants})
+        if entries:
+            return entries
+    for photo in media.get("photos") or []:
+        url = _photo_url_of(photo)
+        if url:
+            entries.append({"kind": "photo", "url": _orig_photo(url), "variants": []})
+    for section, kind in (("video", "video"), ("gif", "gif")):
+        variants = _legacy_variants(media.get(section) or {})
+        if variants:
+            entries.append({"kind": kind, "url": variants[0]["url"], "variants": variants})
+    return entries
+
+
+def _entries_from_vx(data):
+    """Ordered attachments from a VxTwitter payload (``media_extended``)."""
+    entries = []
+    for item in (data or {}).get("media_extended") or []:
+        if not isinstance(item, dict):
+            continue
+        itype = (item.get("type") or "").lower()
+        url = item.get("url")
+        if not url:
+            continue
+        # VxTwitter calls photos "image" (FxTwitter says "photo") — accept
+        # both, and fall back to the URL when the type is missing/unknown.
+        if itype in ("photo", "image") or (itype not in ("video", "gif", "animated_gif")
+                                           and ".mp4" not in url):
+            entries.append({"kind": "photo", "url": _orig_photo(url), "variants": []})
+        elif itype in ("video", "gif", "animated_gif") or ".mp4" in url:
+            entries.append({
+                "kind": "gif" if itype in ("gif", "animated_gif") else "video",
+                "url": url, "variants": [{"url": url, "bitrate": 0}]})
+    if not entries:
+        for url in (data or {}).get("mediaURLs") or []:
+            if ".mp4" in url:
+                entries.append({"kind": "video", "url": url,
+                                "variants": [{"url": url, "bitrate": 0}]})
+            else:
+                entries.append({"kind": "photo", "url": _orig_photo(url), "variants": []})
+    return entries
+
+
+def x_media_entries(url, session=None, timeout=(8, 15)):
+    """Ordered attachments of a tweet: fxtwitter (v2, then legacy) first,
+    VxTwitter when FxTwitter has nothing (404/401 on some age-gated posts,
+    outages, rate limits). ``[]`` when nothing resolves — the caller then
+    continues with yt-dlp / cobalt / gallery-dl."""
+    status = _fxtwitter_status(url, session=session, timeout=timeout)
+    entries = _entries_from_fx(status)
+    if entries:
+        return entries
+    tid = tweet_id(url)
+    if not tid:
+        return []
+    return _entries_from_vx(_fetch_json(_VXTWITTER_API, tid, session, timeout))
 
 
 def x_media_variants(url, session=None, timeout=(8, 15)):
-    """Every downloadable video/GIF variant of a tweet via the fxtwitter API.
-
-    Returns ``[{"url", "bitrate", "gif"}]`` best-first (highest bitrate
-    wins — X labels variants 256k/832k/2176k…). X stores GIFs as silent
-    MP4s (media type ``animated_gif``, bitrate 0) and fxtwitter surfaces
-    them under ``media.gif`` while real videos live under ``media.video``;
-    both are read here, and both variant shapes (``content_type`` /
-    ``type``) are accepted. Bounded and best-effort: any failure logs and
-    returns an empty list so the caller can continue with the photo
-    fallback / yt-dlp / cobalt.
-    """
-    data = _fxtwitter_status(url, session=session, timeout=timeout)
-    if not data:
-        return []
-    media = ((data.get("tweet") or {}).get("media") or {})
+    """Every downloadable video/GIF variant of a tweet, best-first:
+    ``[{"url", "bitrate", "gif"}]`` (highest bitrate wins — X labels
+    variants 256k/832k/2176k…). X stores GIFs as silent MP4s (``gif``
+    flag); VxTwitter entries carry a single best variant with bitrate 0.
+    Bounded and best-effort: returns ``[]`` on any failure."""
     out = []
-    for section, is_gif in (("video", False), ("gif", True)):
-        variants = (media.get(section) or {}).get("variants") or []
-        for variant in variants:
-            if not isinstance(variant, dict):
-                continue
-            ctype = (variant.get("content_type") or variant.get("type") or "")
-            if ctype.split(";")[0].strip().lower() not in ("video/mp4", ""):
-                continue
-            video_url = variant.get("url")
-            if not video_url or ".mp4" not in video_url:
-                continue
-            try:
-                bitrate = int(variant.get("bitrate") or 0)
-            except (TypeError, ValueError):
-                bitrate = 0
-            out.append({"url": video_url, "bitrate": bitrate, "gif": is_gif})
+    for entry in x_media_entries(url, session=session, timeout=timeout):
+        if entry["kind"] not in ("video", "gif"):
+            continue
+        for variant in entry["variants"]:
+            out.append({"url": variant["url"], "bitrate": variant["bitrate"],
+                        "gif": entry["kind"] == "gif"})
     out.sort(key=lambda item: item["bitrate"], reverse=True)
     return out
 
 
 def x_photo_urls_fx(url, session=None, timeout=(8, 15)):
-    """Ordered full-size photo URLs of a tweet via fxtwitter (``media.photos``).
+    """Ordered full-size photo URLs of a tweet via the mirror APIs.
 
     This is the reliable multi-photo path: the status-page HTML scrape
     (``x_photo_urls``) depends on X serving image URLs server-side, which
-    it no longer does consistently, while fxtwitter always lists every
-    attachment in order. pbs.twimg.com URLs get ``name=orig`` appended
-    when they carry no size parameter, so carousels arrive full-size.
-    Returns ``[]`` on any failure.
+    it no longer does consistently, while the mirrors always list every
+    attachment in order. Returns ``[]`` on any failure.
     """
-    data = _fxtwitter_status(url, session=session, timeout=timeout)
-    media = ((data.get("tweet") or {}).get("media") or {})
-    out = []
-    for photo in media.get("photos") or []:
-        if not isinstance(photo, dict):
-            continue
-        url = photo.get("url") or ((photo.get("formats") or {}).get("jpeg"))
-        if not url:
-            continue
-        if "pbs.twimg.com" in url and "name=" not in url:
-            url += ("&" if "?" in url else "?") + "name=orig"
-        out.append(url)
-    return out
+    return [entry["url"] for entry in
+            x_media_entries(url, session=session, timeout=timeout)
+            if entry["kind"] == "photo"]
 
 
 def x_video_urls(url, session=None, timeout=(8, 15)):
@@ -194,7 +319,7 @@ def status_page_images(url, session=None, timeout=20, max_images=10):
             page_url,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+                              "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
                 "Accept": "text/html,application/json,*/*",
             },
             timeout=timeout)
@@ -215,7 +340,6 @@ def status_page_images(url, session=None, timeout=20, max_images=10):
     for u in candidates:
         if u in seen or "profile" in u.lower():
             continue
-        seen.add(u)
         out.append(u)
         if len(out) >= max_images:
             break

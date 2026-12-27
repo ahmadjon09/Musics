@@ -36,6 +36,12 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
   before anything else, and a playlist link always resolves to a single video.
   Powered by a self-hosted [cobalt](https://github.com/imputnet/cobalt) instance,
   with yt-dlp as a fallback
+- 🤖 **Many bots, one server** — admins (`ADMIN_IDS`) open `/admin`, press **Add bot** and
+  paste another bot's token: it is validated, given the full main-bot feature set (same
+  handlers, profile and commands) and connected via webhook at `/tgw/<bot_id>` with a
+  per-bot secret. All extra bots share one webhook receiver and the global thread pools;
+  the main bot keeps long-polling. Tokens persist in the DB meta table (never logged)
+  and reconnect automatically after rebuilds.
 - 🧰 **Cool tools** (reply-to-media commands): `/sticker` — photo/video → 512×512
   WebP sticker; `/gif` — video → looping GIF; `/slow` · `/nightcore` · `/bass` —
   audio effects (slowed+reverb / nightcore / bass boost) on a replied audio/voice/
@@ -83,6 +89,7 @@ Telegram music bot + Gradio UI, running on **Hugging Face ZeroGPU**.
 | `TG_READ_TIMEOUT` | no | Read timeout in seconds for Telegram Bot API calls (default `25`). pyTelegramBotAPI retries transient errors (`RETRY_ON_ERROR`) 3 times; file uploads use `UPLOAD_TIMEOUT=180` s so a 50 MB file is never cut off mid-transfer. |
 | `ADMIN_IDS` | no | Comma/space separated Telegram user IDs (e.g. `123456789,987654321`) allowed to use the **Admin Panel** in the Mini App: status, logs, broadcast, cache clear, maintenance toggle. Unset = no admin. Keep this private. |
 | `WEBAPP_URL` | no | Public HTTPS URL of the Mini App (e.g. `https://<you>.hf.space/miniapp/`). Set together with `ADMIN_IDS` for the full experience; the bot menu button opens the Mini App automatically when this is set. |
+| `WEBHOOK_PUBLIC_URL` | no | Public base URL for extra-bot webhooks (`https://<you>.hf.space`). Optional: on HF Spaces it is derived from `SPACE_ID` automatically. Required only for the `/admin` "Add bot" flow to register webhooks. |
 | `GALLERY_DL_COOKIE_FILE` | no | Optional path to a private Netscape cookie jar used by gallery-dl (Facebook photo posts and the Bluesky/Tumblr/Reddit/Imgur/Mastodon fallback; same format/secret rules as `YTDLP_COOKIE_FILE`). Falls back to `YTDLP_COOKIE_FILE` when unset. Not required for public posts. |
 
 ### SoundCloud login (optional)

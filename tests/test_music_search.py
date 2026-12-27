@@ -22,7 +22,7 @@ from unittest.mock import Mock
 from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
 from instagram_media import InstagramMediaIE, is_instagram_post, is_instagram_story
-from x_media import is_x_url, x_format, x_format_sort, x_media_variants, x_photo_urls
+from x_media import is_x_url, x_format, x_format_sort, x_media_entries, x_media_variants, x_photo_urls
 from media_probe import probe_bytes as _probe_media_bytes, sniff_kind
 from facebook_media import is_facebook_post, is_facebook_url, is_facebook_video, download_facebook_photos, GalleryDlError
 from instagram_music import music_in_post, best_track_in_post
@@ -57,7 +57,8 @@ FUNCTIONS = {
     '_ytdlp_error', 'results_page', 'esc', 'shorten', 'fill_inline_message', 'with_retry',
     # per-source media fallbacks (Pinterest / X / Facebook / Instagram Stories)
     '_source_kind', '_run_source', '_source_video_item', '_media_fallbacks',
-    '_pinterest_video_fallback', '_x_video_fallback', '_facebook_video_fallback',
+    '_pinterest_video_fallback', '_x_video_fallback', '_x_media_fallback',
+    '_x_gallery_fallback', '_facebook_video_fallback',
     '_instagram_story_fallback', '_SourceTimeout', '_is_timeout_error',
     # wide platform fallbacks (Threads / Telegram / gallery-dl networks)
     '_fetch_items_parallel', '_items_from_media_urls',
@@ -349,6 +350,9 @@ class MusicTests(unittest.TestCase):
             'GalleryDlError': GalleryDlError,
             'music_in_post': music_in_post, 'best_track_in_post': Mock(return_value=None),
             '_x_photo_fallback': Mock(return_value=None),
+            '_x_media_fallback': Mock(return_value=None),
+            '_x_gallery_fallback': Mock(return_value=None),
+            'x_media_entries': Mock(return_value=[]),
             '_facebook_photo_fallback': Mock(return_value=None),
             '_pinterest_photo': Mock(return_value=None),
             'rank_results': rank_results, 'relevance_score': relevance_score,
