@@ -5813,55 +5813,62 @@ class MiniAppServices:
         return _miniapp_cache_clear(scope)
 
 
-def _mount_front(path, sub_app, name):
-    """Mount a sub-app at the FRONT of Gradio's route table.
+def _build_parent_app():
+    """ONE parent ASGI app owning the whole route table, served by our
+    own uvicorn (the documented gr.mount_gradio_app pattern):
 
-    Gradio's own frontend catch-all can sit ahead of anything appended
-    with .mount(): POSTs to /tgw/... then die with 405 inside Gradio's
-    GET-only frontend route (Telegram reported exactly that: 'Wrong
-    response from the webhook: 405 Method Not Allowed'). Inserting at
-    index 0 makes our prefixes win unconditionally."""
-    demo.app.routes.insert(0, Mount(path, sub_app, name=name))
+        /tgw/<bot_id>   extra-bots webhook receiver (POST + GET health)
+        /miniapp/*      Telegram Mini App + its admin surface
+        /*              Gradio placeholder UI (mounted LAST — its
+                        catch-all must never shadow our POST routes)
 
-
-def _mount_self_check(path):
-    """Probe the served route table right after mounting: a POST to an
-    unknown id must reach OUR app (404), never Gradio's catch-all (405)."""
+    This replaces launch()-then-mount: on the Space, sub-apps mounted
+    onto demo.app after launch() never reliably reached the served app
+    (append-.mount() -> Telegram saw Gradio's 405; front-insert still
+    did not deliver), so we stop depending on Gradio's launch internals
+    entirely — route order here is explicit and version-proof."""
+    routes = [Mount("/tgw", build_webhook_app(), name="tgw")]
     try:
-        from starlette.testclient import TestClient
-        client = TestClient(demo.app, raise_server_exceptions=False)
-        code = client.post(f"{path}/__probe__", json={"update_id": 1}).status_code
-        log.info("mount self-check: POST %s/__probe__ -> %s", path, code)
-        return code == 404
+        routes.append(Mount("/miniapp", build_miniapp_app(MiniAppServices()),
+                            name="miniapp"))
     except Exception as e:
-        log.warning("mount self-check for %s failed (%s)", path, type(e).__name__)
-        return False
+        log.error("Failed to build Mini App: %s", e)
+    parent = Starlette(routes=routes)
+    parent = gr.mount_gradio_app(parent, demo, path="/")
+    log.info("HTTP parent app built: /tgw + /miniapp + Gradio (public base: %s)",
+             _webhook_base() or "NOT SET — set WEBHOOK_PUBLIC_URL")
+    return parent
 
 
-def _mount_miniapp():
+def _serve_probe(port):
+    """Real-HTTP probe a few seconds after boot: POST /tgw/__probe__ must
+    answer 404 from OUR webhook app (unknown bot), GET / must answer 200.
+    Logged loudly so Space logs show immediately whether the public
+    routing inside the container is healthy."""
+    time.sleep(3)
     try:
-        svc = MiniAppServices()
-        miniapp = build_miniapp_app(svc)
-        _mount_front("/miniapp", miniapp, "miniapp")
-        _mount_self_check("/miniapp")
-        log.info("Mini App mounted at /miniapp")
-        return miniapp
+        r = requests.post(f"http://127.0.0.1:{port}/tgw/__probe__",
+                          json={"update_id": 1}, timeout=15)
+        log.info("serve probe: POST /tgw/__probe__ -> %s (404 = webhook app reachable)", r.status_code)
     except Exception as e:
-        log.error("Failed to mount Mini App: %s", e)
-        return None
-
-
-def _mount_webhook():
-    """Mount the shared extra-bots webhook receiver at /tgw/<bot_id>."""
+        log.warning("serve probe /tgw failed (%s)", type(e).__name__)
     try:
-        _mount_front("/tgw", build_webhook_app(), "tgw")
-        _mount_self_check("/tgw")
-        log.info("Webhook receiver mounted at /tgw (public base: %s)",
-                 _webhook_base() or "NOT SET — set WEBHOOK_PUBLIC_URL")
-        return True
+        r = requests.get(f"http://127.0.0.1:{port}/", timeout=15)
+        log.info("serve probe: GET / -> %s", r.status_code)
     except Exception as e:
-        log.error("Failed to mount webhook receiver: %s", e)
-        return False
+        log.warning("serve probe / failed (%s)", type(e).__name__)
+
+
+def _serve():
+    """Serve the parent app with our own uvicorn on the Space port
+    (GRADIO_SERVER_PORT/PORT envs honoured, default 7860)."""
+    import uvicorn
+    host = os.getenv("GRADIO_SERVER_NAME", "0.0.0.0")
+    port = int(os.getenv("GRADIO_SERVER_PORT", os.getenv("PORT", "7860")))
+    threading.Thread(target=_serve_probe, args=(port,), daemon=True,
+                     name="serve-probe").start()
+    log.info("serving HTTP parent app on %s:%s (uvicorn)", host, port)
+    uvicorn.run(_build_parent_app(), host=host, port=port, log_level="warning")
 
 
 with gr.Blocks(title="In deployment") as demo:
@@ -5873,13 +5880,7 @@ if __name__ == "__main__":
     SIDE_POOL.submit(sc_client_id)  # warm up so the first search is fast
     if bot:
         threading.Thread(target=run_bot, daemon=True, name="telegram-bot").start()
-    # Gradio's launch() recreates the app internally (App.create_app) and starts it,
-    # so the Mini App must be mounted onto the final app object once it exists.
-    demo.launch(prevent_thread_lock=True)
-    _mount_miniapp()
-    _mount_webhook()
-    try:
-        while True:
-            time.sleep(3600)
-    except (KeyboardInterrupt, OSError):
-        pass
+    # Serve everything (Gradio placeholder + Mini App + multi-bot webhook
+    # receiver) from ONE parent app under our own uvicorn — see
+    # _build_parent_app for why launch()-then-mount was abandoned.
+    _serve()

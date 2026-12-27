@@ -7,6 +7,7 @@ mutagen
 qrcode>=7.4  # /qr command (QR PNG generation; pillow already present)
 shazamio==0.9.0
 pyTelegramBotAPI==4.37.1
+uvicorn  # we serve the parent ASGI app (webhook + miniapp + Gradio) ourselves; see _build_parent_app in app.py
 yt-dlp[default,curl-cffi,deno]>=2026.10.14
 # PO-token provider plugin for YouTube bot checks (active only when
 # YTDLP_POT_PROVIDER_URL / YTDLP_POT_SCRIPT_HOME is configured; see README).

@@ -272,5 +272,22 @@ class WebhookDiagnosticsTests(unittest.TestCase):
         self.assertFalse(app._reassert_webhook(999))
 
 
+class ParentAppTests(unittest.TestCase):
+    """The served app is built by us now (webhook + miniapp first,
+    Gradio last) — mounts onto a launched demo.app proved unreliable
+    on the Space (Telegram saw 405 / no delivery at all)."""
+
+    def test_webhook_reached_before_gradio_catchall(self):
+        from starlette.testclient import TestClient
+        parent = app._build_parent_app()
+        client = TestClient(parent, raise_server_exceptions=False)
+        # Unknown bot: OUR webhook app answers 404 (never Gradio's 405).
+        resp = client.post("/tgw/999999", json={"update_id": 1},
+                           headers={"x-telegram-bot-api-secret-token": "x"})
+        self.assertEqual(resp.status_code, 404)
+        # Gradio placeholder still served at the root.
+        self.assertEqual(client.get("/").status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()
