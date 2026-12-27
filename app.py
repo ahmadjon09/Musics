@@ -4545,7 +4545,9 @@ def _fetch_brand_asset(url, filename, magic):
 
 def _gif_to_mp4(gif_bytes):
     """bot-loop.gif -> square silent MP4: Telegram's animated profile
-    photo (InputProfilePhotoAnimated) accepts MPEG4 video, not GIF."""
+    photo (InputProfilePhotoAnimated) accepts MPEG4 video (<=5s, square,
+    up to 640x640), not GIF. The 640x360 loop is PADDED to a square
+    (not cropped) so the icon wheel stays fully visible."""
     exe = _ffmpeg_exe()
     if not exe:
         return None
@@ -4555,8 +4557,9 @@ def _gif_to_mp4(gif_bytes):
             dst = os.path.join(d, "loop.mp4")
             with open(src, "wb") as f:
                 f.write(gif_bytes)
-            subprocess.run([exe, "-y", "-i", src, "-an",
-                            "-vf", "scale=512:512:force_original_aspect_ratio=increase,crop=512:512",
+            subprocess.run([exe, "-y", "-i", src, "-an", "-t", "5",
+                            "-vf", "fps=30,scale=640:640:force_original_aspect_ratio=decrease,"
+                                   "pad=640:640:(ow-iw)/2:(oh-ih)/2:black",
                             "-c:v", "libx264", "-pix_fmt", "yuv420p",
                             "-movflags", "+faststart", dst],
                            check=True, capture_output=True, timeout=120)
@@ -4582,10 +4585,17 @@ def _png_to_jpeg(png_bytes):
 def _apply_bot_photo(target, bot_id):
     """Set the bot's profile photo from the official brand assets — once
     per bot (recorded in the meta table, never purged); afterwards an
-    owner's manual change is never fought. Preference: the animated loop
-    (bot-loop.gif converted to MP4) as animated profile photo, fallback
-    the 192px logo as a static JPEG. Every new webhook bot and restored
-    bot goes through setup_bot_profile, so they brand themselves too."""
+    owner's manual change is never fought.
+
+    Telegram gives a bot ONE profile photo, and that photo is exactly
+    the big picture shown above the description on the bot info page
+    ('What can this bot do?'). So the animated loop (bot-loop.gif
+    converted to MP4) becomes the animated profile photo — it plays
+    looped in the description picture, and its poster frame serves as
+    the small avatar. The 192px logo remains the static fallback when
+    the animation cannot be produced/applied. Every new webhook bot
+    and restored bot goes through setup_bot_profile, so they all
+    brand themselves the same way."""
     if not bot_id:
         return
     try:
@@ -4601,7 +4611,8 @@ def _apply_bot_photo(target, bot_id):
         if mp4:
             try:
                 if target.set_my_profile_photo(types.InputProfilePhotoAnimated(
-                        types.InputFile(io.BytesIO(mp4), "bot-loop.mp4"))):
+                        types.InputFile(io.BytesIO(mp4), "bot-loop.mp4"),
+                        main_frame_timestamp=1.0)):
                     kind = "animated"
             except Exception as e:
                 log.info("animated brand photo rejected (%s)", type(e).__name__)
