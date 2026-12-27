@@ -55,6 +55,13 @@ from urllib.parse import parse_qsl, quote_plus, urljoin, urlparse
 
 from PIL import Image
 
+# HF Spaces exports GRADIO_SSR_MODE=true: gr.mount_gradio_app then starts a
+# Node SSR server on the first free port (7860) BEFORE our uvicorn binds —
+# the Space crash-looped with Errno 98. Our Gradio UI is a static
+# placeholder; SSR is never needed. (mount_gradio_app also gets
+# ssr_mode=False explicitly — belt and braces, see _build_parent_app.)
+os.environ.setdefault("GRADIO_SSR_MODE", "false")
+
 import gradio as gr
 import numpy as np
 import requests
@@ -85,7 +92,6 @@ from telegram_media import is_telegram_post_url, telegram_media_urls
 from instagram_music import music_in_post, best_track_in_post
 from ranking import rank_results, relevance_score, pin_exact_match
 import status as _bot_status
-from miniapp import build_miniapp_app, parse_admin_ids
 from media_probe import probe_bytes as _probe_media_bytes, sniff_kind, start_rust_download
 from circle_video import CircleError, make_circle, make_gif
 from audio_effects import apply_effect
@@ -207,8 +213,17 @@ if COBALT_API_URL and not COBALT_API_URL.endswith("/"):
 _bot_status.attach_log_capture()
 
 # ADMIN_IDS (comma/space separated) gates the admin panel + maintenance control.
+def parse_admin_ids(raw):
+    """Parse ADMIN_IDS (comma/space separated list of Telegram user ids)."""
+    out = set()
+    for part in (raw or "").replace(";", " ").replace(",", " ").split():
+        part = part.strip()
+        if part.isdigit():
+            out.add(int(part))
+    return out
+
+
 ADMIN_IDS = parse_admin_ids(os.getenv("ADMIN_IDS", ""))
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 
 _maintenance = {"on": False}
 
@@ -4430,8 +4445,7 @@ def help_rich_html(user_id=None):
 
     The same text as the classic help is reused (raw newlines become <br>); the buttons live
     inside the message body as <tg-button-row> / <tg-button> elements instead of a reply
-    keyboard. The Mini App button (private chats only) gets the same treatment — admins
-    get the Admin Panel button, everyone else the player button.
+    keyboard.
     """
     head = help_text().replace("\n", "<br>")
     rows = [
@@ -4443,14 +4457,6 @@ def help_rich_html(user_id=None):
         f'<tg-button type="callback_data" data="langmenu">{t("btn_language")}</tg-button>'
         '</tg-button-row>',
     ]
-    if WEBAPP_URL:
-        admin = is_admin(user_id) if user_id else False
-        url = WEBAPP_URL.rstrip("/") + ("/#admin" if admin else "")
-        btn_text = t("btn_admin_panel") if admin else t("btn_open_miniapp")
-        rows.append(
-            '<tg-button-row align="center">'
-            f'<tg-button type="web_app" style="success" url="{html.escape(url)}">{btn_text}</tg-button>'
-            '</tg-button-row>')
     return head + "".join(rows)
 
 
@@ -4474,22 +4480,6 @@ def send_rich_help(chat_id, user_id=None):
     except Exception as e:
         log.info("rich help failed (%s) — using classic help", type(e).__name__)
         return False
-
-
-def setup_menu_button():
-    """Point the default menu button at the Mini App (when WEBAPP_URL is set).
-
-    The bot's menu button opens the Web App; the URL must be registered with
-    BotFather (`/newapp`) for Telegram to honor it. Failing this is non-fatal.
-    """
-    if not BOT_USERNAME or not WEBAPP_URL:
-        return
-    try:
-        bot.set_chat_menu_button(menu_button=types.MenuButtonWebApp(
-            "Music", types.WebAppInfo(WEBAPP_URL)))
-        log.info("Menu button set to Mini App")
-    except Exception as e:
-        log.warning("Could not set menu button (%s); register the Mini App with BotFather instead", e)
 
 
 # ---------- official-site branding (kuyim.uz assets) ----------
@@ -5618,7 +5608,6 @@ def run_bot():
             log.info("🚀 Bot @%s started (long polling)", me.username)
             SIDE_POOL.submit(_restore_extra_bots)
             SIDE_POOL.submit(setup_bot_profile)
-            SIDE_POOL.submit(setup_menu_button)
             bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True,
                                 allowed_updates=["message", "callback_query", "inline_query",
                                                  "chosen_inline_result"])
@@ -5675,150 +5664,11 @@ PLACEHOLDER_HTML = """
 
 
 
-# ---------- Mini App service bag ----------
-
-def _public_track(track):
-    """Sanitized, JSON-safe view used by the Mini App (never leaks tokens)."""
-    if not track:
-        return None
-    return {
-        "id": track.get("id"),
-        "source": track.get("source"),
-        "title": track.get("title") or track.get("name") or "Untitled",
-        "artist": track.get("artist") or "Unknown artist",
-        "duration": int(track.get("duration") or 0),
-        "cover": track.get("cover"),
-        "url": track.get("url"),
-    }
-
-
-def _miniapp_search(query, limit=20):
-    limit = min(30, max(1, int(limit or 20)))
-    tracks = search_tracks(query, limit)
-    return [_public_track(t) for t in tracks if t]
-
-
-def _miniapp_history(limit=8):
-    with _tracks_lock:
-        recent = list(_tracks.values())[-limit:]
-    return [_public_track(t) for t in reversed(recent)]
-
-
-def _miniapp_get_track(tid):
-    try:
-        track = get_track(tid)
-    except Exception as e:
-        log.info("miniapp get_track(%s) failed: %s", tid, e)
-        return None
-    return _public_track(track)
-
-
-def _miniapp_stream_track(tid):
-    track = get_track(tid)
-    data, ext = download_audio(track)
-    cover_job = SIDE_POOL.submit(fetch_cover, track.get("cover"))
-    cover, thumb = cover_job.result()
-    if not data:
-        raise RuntimeError("empty audio")
-    data = tag_audio(data, ext, track, cover)
-    name = safe_filename(f"{track['artist']} - {track['title']}") + "." + ext
-    return {"data": data, "ext": ext, "name": name}
-
-
-def _miniapp_broadcast(text):
-    """Send a message to every chat the bot has sent results to (best-effort)."""
-    if not bot or not text:
-        return {"sent": 0, "failed": 0}
-    with _sessions_lock:
-        chat_ids = {cid for cid, _ in _sessions}
-    sent = failed = 0
-    for cid in chat_ids:
-        try:
-            bot.send_message(cid, text, link_preview_options=NO_PREVIEW)
-            sent += 1
-        except Exception as e:
-            failed += 1
-            log.info("broadcast to %s failed (%s)", cid, type(e).__name__)
-    return {"sent": sent, "failed": failed}
-
-
-_SEARCH_KEY_PREFIXES = ("search7:", "ytsearch6:", "related2:", "searchm:")
-
-
-def _miniapp_cache_clear(scope):
-    scope = scope or "all"
-    if scope == "search":
-        try:
-            deleted = store.delete_prefixes(_SEARCH_KEY_PREFIXES)
-        except Exception as e:
-            log.warning("search cache clear failed: %s", e)
-            deleted = 0
-        return {"deleted": deleted}
-    try:
-        deleted = store.delete_all()
-    except Exception as e:
-        log.warning("cache clear failed: %s", e)
-        deleted = 0
-    return {"deleted": deleted}
-
-
-class MiniAppServices:
-    @property
-    def bot_token(self):
-        return BOT_TOKEN
-
-    @property
-    def bot_username(self):
-        return BOT_USERNAME or ""
-
-    def is_admin(self, user_id):
-        return is_admin(user_id)
-
-    def maintenance(self):
-        return maintenance_enabled()
-
-    def set_maintenance(self, on):
-        return set_maintenance(on)
-
-    def search(self, query, limit=20):
-        return _miniapp_search(query, limit)
-
-    def get_track(self, tid):
-        return _miniapp_get_track(tid)
-
-    def history(self, limit=8):
-        return _miniapp_history(limit)
-
-    def stream_track(self, tid):
-        return _miniapp_stream_track(tid)
-
-    def status_snapshot(self):
-        snap = _bot_status.get_status_snapshot()
-        snap["active_jobs"] = _bot_status.active_jobs()
-        return snap
-
-    def cache_stats(self):
-        return _cache_stats()
-
-    def user_count(self):
-        return _user_count()
-
-    def recent_logs(self, n=60):
-        return _logs(n)
-
-    def broadcast(self, text):
-        return _miniapp_broadcast(text)
-
-    def cache_clear(self, scope):
-        return _miniapp_cache_clear(scope)
-
-
 def _build_parent_app():
     """ONE parent ASGI app owning the whole route table, served by our
     own uvicorn (the documented gr.mount_gradio_app pattern):
 
         /tgw/<bot_id>   extra-bots webhook receiver (POST + GET health)
-        /miniapp/*      Telegram Mini App + its admin surface
         /*              Gradio placeholder UI (mounted LAST — its
                         catch-all must never shadow our POST routes)
 
@@ -5828,14 +5678,12 @@ def _build_parent_app():
     did not deliver), so we stop depending on Gradio's launch internals
     entirely — route order here is explicit and version-proof."""
     routes = [Mount("/tgw", build_webhook_app(), name="tgw")]
-    try:
-        routes.append(Mount("/miniapp", build_miniapp_app(MiniAppServices()),
-                            name="miniapp"))
-    except Exception as e:
-        log.error("Failed to build Mini App: %s", e)
     parent = Starlette(routes=routes)
-    parent = gr.mount_gradio_app(parent, demo, path="/")
-    log.info("HTTP parent app built: /tgw + /miniapp + Gradio (public base: %s)",
+    # ssr_mode=False is REQUIRED on Spaces (see the GRADIO_SSR_MODE note at
+    # the gradio import): with SSR on, mounting starts a Node server that
+    # squats port 7860 before uvicorn binds it (Errno 98 crash-loop).
+    parent = gr.mount_gradio_app(parent, demo, path="/", ssr_mode=False)
+    log.info("HTTP parent app built: /tgw + Gradio (public base: %s)",
              _webhook_base() or "NOT SET — set WEBHOOK_PUBLIC_URL")
     return parent
 
@@ -5880,7 +5728,7 @@ if __name__ == "__main__":
     SIDE_POOL.submit(sc_client_id)  # warm up so the first search is fast
     if bot:
         threading.Thread(target=run_bot, daemon=True, name="telegram-bot").start()
-    # Serve everything (Gradio placeholder + Mini App + multi-bot webhook
-    # receiver) from ONE parent app under our own uvicorn — see
-    # _build_parent_app for why launch()-then-mount was abandoned.
+    # Serve everything (Gradio placeholder + multi-bot webhook receiver)
+    # from ONE parent app under our own uvicorn — see _build_parent_app
+    # for why launch()-then-mount was abandoned.
     _serve()
