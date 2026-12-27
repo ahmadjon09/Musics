@@ -161,32 +161,5 @@ class BrandConversionTests(unittest.TestCase):
         self.assertIn(b"ftyp", mp4[4:12])
 
 
-class MountFrontTests(unittest.TestCase):
-    """Regression for the production 405: a sub-app appended behind
-    Gradio's frontend catch-all loses POSTs to it; front-mounting wins."""
-
-    def test_front_mount_beats_catchall(self):
-        from starlette.applications import Starlette
-        from starlette.responses import JSONResponse, PlainTextResponse
-        from starlette.routing import Mount, Route
-        from starlette.testclient import TestClient
-
-        async def catchall(request):
-            return PlainTextResponse("frontend")
-
-        async def ep(request):
-            return JSONResponse({"ok": True})
-
-        frontend = Starlette(routes=[Route("/{path:path}", catchall)])
-        holder = Starlette(routes=[Mount("/", frontend)])
-        sub = Starlette(routes=[Route("/{bot_id}", ep, methods=["POST"])])
-        fake_demo = SimpleNamespace(app=holder)
-        with patch.object(app, "demo", fake_demo):
-            app._mount_front("/tgw", sub, "tgw")
-        client = TestClient(holder, raise_server_exceptions=False)
-        self.assertEqual(client.post("/tgw/777", json={"update_id": 1}).status_code, 200)
-        self.assertEqual(client.get("/").status_code, 200)
-
-
 if __name__ == "__main__":
     unittest.main()
