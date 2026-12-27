@@ -28,9 +28,11 @@ except ImportError:
     spaces = _spaces
 
 import asyncio
+import contextvars
 import functools
 import glob
 import hashlib
+import hmac
 import html
 from http.cookiejar import MozillaCookieJar
 from http.cookies import SimpleCookie, CookieError
@@ -39,6 +41,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -62,13 +65,17 @@ from mutagen.mp4 import MP4, MP4Cover
 from shazamio import Shazam
 from telebot import apihelper, types
 
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
+
 from db import open_store, migrate_legacy_json, read_legacy_json
 from i18n import LANGS, set_lang, t, tracks_count
 from youtube_egress import WarpManager
 from instagram_media import (InstagramMediaIE, is_instagram_post, is_instagram_story,
                              story_media_url)
-from x_media import (is_x_url, x_format, x_format_sort, x_media_variants,
-                     x_photo_urls, x_photo_urls_fx)
+from x_media import (is_x_url, x_format, x_format_sort, x_media_entries,
+                     x_media_variants, x_photo_urls, x_photo_urls_fx)
 from facebook_media import (is_facebook_url, is_facebook_video, is_facebook_post,
                             download_facebook_photos, facebook_video_url, GalleryDlError)
 from pinterest_media import is_pinterest_url, pinterest_media_url
@@ -2029,7 +2036,7 @@ def _media_ytdlp(url):
 
 # Hard ceiling for one source-specific fallback attempt (seconds). The primary
 # yt-dlp extraction is bounded by its own socket_timeout/retries.
-SOURCE_TIMEOUTS = {"pinterest": 45, "x": 45, "facebook": 60, "instagram": 45,
+SOURCE_TIMEOUTS = {"pinterest": 45, "x": 90, "facebook": 60, "instagram": 45,
                    "threads": 90, "telegram": 60, "bluesky": 90, "tumblr": 90,
                    "reddit": 90, "imgur": 90, "mastodon": 90,
                    "default": 60}
@@ -2166,6 +2173,87 @@ def _x_video_fallback(url, opts=None):
     return None
 
 
+def _x_media_fallback(url, opts=None):
+    """X/Twitter: every attachment of the post, IN ORDER — photos, videos
+    and GIFs mixed — via the mirror status APIs (x_media_entries:
+    FxTwitter v2/legacy, then VxTwitter). This is the route that still
+    works when yt-dlp's GraphQL is blocked from this IP (its syndication
+    fallback now answers 403) and for photo posts yt-dlp drops entirely.
+    Runs only when cobalt/yt-dlp produced nothing."""
+    if not is_x_url(url):
+        return None
+    entries = x_media_entries(url)[:MAX_CAROUSEL_ITEMS]
+    if not entries:
+        return None
+    items = []
+    saw_too_big = False
+    for entry in entries:
+        if entry["kind"] == "photo":
+            try:
+                blob, ctype = fetch_limited(entry["url"])
+            except TooBigError:
+                saw_too_big = True
+                continue
+            except Exception as e:
+                log.info("X photo download failed (%s)", type(e).__name__)
+                continue
+            kind = sniff_kind(blob) or media_kind(entry["url"], ctype)
+            if kind == "document":
+                continue
+            ext = _ext(entry["url"])
+            if kind == "animation" and blob[:6] in (b"GIF87a", b"GIF89a"):
+                ext = "gif"
+            elif ext not in PHOTO_EXT | VIDEO_EXT | AUDIO_EXT:
+                ext = {"photo": "jpg", "video": "mp4", "animation": "mp4", "audio": "mp3"}.get(kind, "bin")
+            items.append(media_item(kind, blob, f"x.{ext}"))
+            continue
+        # video / gif: variants best-first (a too-big best variant falls
+        # through to smaller ones instead of failing the whole post)
+        got = None
+        for variant in entry.get("variants") or [{"url": entry["url"]}]:
+            try:
+                got = _source_video_item(variant["url"], "x")
+            except TooBigError:
+                saw_too_big = True
+                continue
+            except Exception as e:
+                log.info("X variant download failed (%s)", type(e).__name__)
+                continue
+            if got:
+                break
+        if got:
+            if entry["kind"] == "gif":
+                for item in got["items"]:
+                    if item["kind"] == "video":
+                        item["kind"] = "animation"
+            items.extend(got["items"])
+        if len(items) >= MAX_CAROUSEL_ITEMS:
+            break
+    if items:
+        return {"items": items, "title": None}
+    if saw_too_big:
+        raise TooBigError()
+    return None
+
+
+def _x_gallery_fallback(url, opts=None):
+    """X via gallery-dl — only with a configured cookie jar: X's guest API
+    is unreliable from datacenter IPs, but with session cookies
+    gallery-dl's twitter extractor resolves posts every other route misses."""
+    if not is_x_url(url):
+        return None
+    cookie_file = GALLERY_DL_COOKIE_FILE or YTDLP_COOKIE_FILE or None
+    if not cookie_file:
+        return None
+    try:
+        refs = download_gallery_refs(url, cookie_file=cookie_file, timeout=25)
+    except Exception as e:
+        log.info("gallery-dl X fallback failed (%s)", type(e).__name__)
+        return None
+    items = _items_from_media_urls([r["url"] for r in refs][:MAX_CAROUSEL_ITEMS], "x-gallery")
+    return {"items": items, "title": None} if items else None
+
+
 def _facebook_video_fallback(url, opts=None):
     """Facebook video/reel: direct MP4 from the page's playable_url JSON."""
     if not (is_facebook_video(url) or is_facebook_post(url)):
@@ -2274,7 +2362,7 @@ def _media_fallbacks(url):
     if is_pinterest_url(url):
         return [_pinterest_video_fallback, _pinterest_photo]
     if is_x_url(url):
-        return [_x_video_fallback, _x_photo_fallback]
+        return [_x_media_fallback, _x_gallery_fallback]
     if is_facebook_post(url):
         return [_facebook_photo_fallback, _facebook_video_fallback]
     if is_facebook_video(url):
@@ -2877,10 +2965,54 @@ class _LogExceptions(telebot.ExceptionHandler):
 _POLL_CONFLICT = threading.Event()
 
 
-bot = (telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16, exception_handler=_LogExceptions())
-       if BOT_TOKEN else None)
+# The bot handling the CURRENT update. Webhook dispatch for extra bots sets
+# it (in the dispatch thread) so every shared helper below — send_track,
+# handle_link, effects, ... — answers through the right bot's token while
+# the main bot keeps long-polling on the default.
+_current_bot = contextvars.ContextVar("musics_current_bot", default=None)
+_INST_USERNAMES = {}  # id(TeleBot instance) -> username (no @), for t.me links
+
+
+class _BotProxy:
+    """Stand-in for the global `bot`: forwards to the instance set in
+    `_current_bot` (extra webhook bots), else the main bot. Tests patch
+    `app.bot` wholesale, which replaces this proxy entirely."""
+
+    def _target(self):
+        return _current_bot.get() or _MAIN_BOT
+
+    def __getattr__(self, name):
+        target = self._target()
+        if target is None:
+            raise AttributeError(name)
+        return getattr(target, name)
+
+    def __setattr__(self, name, value):
+        target = self._target()
+        if target is None:
+            raise AttributeError(name)
+        setattr(target, name, value)
+
+    def __bool__(self):
+        return self._target() is not None
+
+
+_MAIN_BOT = (telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", num_threads=16, exception_handler=_LogExceptions())
+             if BOT_TOKEN else None)
+bot = _BotProxy()
+_MAIN_BOT_ID = None
 bot_status = "⚠️ `BOT_TOKEN` secret is not set — Telegram bot is disabled."
 BOT_USERNAME = ""
+
+
+def _current_username():
+    """Username of the bot handling this update (for t.me start links)."""
+    inst = _current_bot.get() or _MAIN_BOT
+    if inst is not None:
+        name = _INST_USERNAMES.get(id(inst))
+        if name:
+            return name
+    return BOT_USERNAME
 
 # --- Telegram API resilience -------------------------------------------------
 # The old defaults (30 s read timeout, RETRY_ON_ERROR=False) are exactly what
@@ -2901,7 +3033,7 @@ apihelper.RETRY_TIMEOUT = 1
 def safe_answer_callback(call, text=None, show_alert=False):
     """Always attempt answerCallbackQuery (with retry), never raise: an unanswered
     query shows 'query too old' in the user's client and used to spam the logs."""
-    if bot is None or call is None:
+    if not bot or call is None:
         return
     try:
         with_retry(lambda: bot.answer_callback_query(call.id, text, show_alert=show_alert),
@@ -2912,7 +3044,7 @@ def safe_answer_callback(call, text=None, show_alert=False):
 
 def safe_answer_inline(query, results, **kwargs):
     """answerInlineQuery with retry — the inline handler hit read timeouts here."""
-    if bot is None or query is None:
+    if not bot or query is None:
         return
     try:
         with_retry(lambda: bot.answer_inline_query(query.id, results, **kwargs),
@@ -3093,7 +3225,7 @@ def reply_params(message_id):
 
 
 def start_link(payload):
-    return f"https://t.me/{BOT_USERNAME}?start={payload}"
+    return f"https://t.me/{_current_username()}?start={payload}"
 
 
 # ---------- language ----------
@@ -4360,12 +4492,18 @@ def setup_menu_button():
         log.warning("Could not set menu button (%s); register the Mini App with BotFather instead", e)
 
 
-def setup_bot_profile():
-    """Command menu + description in every language (description only if the owner hasn't set one)."""
+def setup_bot_profile(real_bot=None):
+    """Command menu + description in every language (description only if the owner hasn't set one).
+
+    `real_bot` defaults to the main bot; extra webhook bots get the same profile.
+    """
+    target = real_bot or _MAIN_BOT
+    if target is None:
+        return
     for lang in LANGS:
         code = None if lang == "en" else lang  # English is the default for all other languages
         try:
-            bot.set_my_commands([
+            target.set_my_commands([
                 types.BotCommand("search", t("cmd_search", lang)),
                 types.BotCommand("lyrics", t("cmd_lyrics", lang)),
                 types.BotCommand("lang", t("cmd_lang", lang)),
@@ -4382,10 +4520,10 @@ def setup_bot_profile():
                 types.BotCommand("coin", t("cmd_coin", lang)),
                 types.BotCommand("cancel", t("cmd_cancel", lang)),
             ], language_code=code)
-            if not (bot.get_my_description(language_code=code).description or "").strip():
-                bot.set_my_description(t("bot_description", lang), language_code=code)
-            if not (bot.get_my_short_description(language_code=code).short_description or "").strip():
-                bot.set_my_short_description(t("bot_short_description", lang), language_code=code)
+            if not (target.get_my_description(language_code=code).description or "").strip():
+                target.set_my_description(t("bot_description", lang), language_code=code)
+            if not (target.get_my_short_description(language_code=code).short_description or "").strip():
+                target.set_my_short_description(t("bot_short_description", lang), language_code=code)
         except Exception as e:
             log.warning("could not set bot profile (%s): %s", lang, e)
 
@@ -4411,9 +4549,9 @@ def _maintenance_response(chat_id, user_id):
 
 # ---------- handlers ----------
 
-if bot:
+def _register_handlers(real_bot):
 
-    @bot.message_handler(commands=["start"])
+    @real_bot.message_handler(commands=["start"])
     @localized
     @guarded
     def cmd_start(message):
@@ -4436,13 +4574,13 @@ if bot:
         with_effect(bot.send_message, chat_id, welcome_text(), reply_markup=help_menu_keyboard(),
                     effect=EFFECT_PARTY)
 
-    @bot.message_handler(commands=["lang", "language"])
+    @real_bot.message_handler(commands=["lang", "language"])
     @localized
     @guarded
     def cmd_lang(message):
         send_language_picker(message.chat.id, message.from_user)
 
-    @bot.message_handler(commands=["help"])
+    @real_bot.message_handler(commands=["help"])
     @localized
     @guarded
     def cmd_help(message):
@@ -4456,7 +4594,7 @@ if bot:
             log.info("help menu send failed (%s); using classic help", type(e).__name__)
             send_classic_help(chat_id)
 
-    @bot.message_handler(commands=["search"])
+    @real_bot.message_handler(commands=["search"])
     @localized
     @guarded
     def cmd_search(message):
@@ -4468,7 +4606,7 @@ if bot:
             return
         send_search(message.chat.id, query)
 
-    @bot.message_handler(commands=["lyrics"])
+    @real_bot.message_handler(commands=["lyrics"])
     @localized
     @guarded
     def cmd_lyrics(message):
@@ -4483,7 +4621,7 @@ if bot:
             return
         send_lyrics(message.chat.id, query=query, reply_to=message.message_id)
 
-    @bot.message_handler(commands=["circle"])
+    @real_bot.message_handler(commands=["circle"])
     @localized
     @guarded
     def cmd_circle(message):
@@ -4503,39 +4641,39 @@ if bot:
         _arm_circle_wait(message.from_user.id)
         bot.reply_to(message, t("circle_wait"))
 
-    @bot.message_handler(commands=["cancel"])
+    @real_bot.message_handler(commands=["cancel"])
     @localized
     @guarded
     def cmd_cancel(message):
         _clear_circle_wait(message.from_user.id)
         bot.reply_to(message, t("cancelled"))
 
-    @bot.message_handler(commands=["slow", "nightcore", "bass"])
+    @real_bot.message_handler(commands=["slow", "nightcore", "bass"])
     @localized
     @guarded
     def cmd_effect(message):
         effect = (message.text or "").partition(" ")[0].lstrip("/").split("@")[0].lower()
         run_audio_effect(message, effect if effect in ("slow", "nightcore", "bass") else "slow")
 
-    @bot.message_handler(commands=["sticker"])
+    @real_bot.message_handler(commands=["sticker"])
     @localized
     @guarded
     def cmd_sticker(message):
         run_sticker(message)
 
-    @bot.message_handler(commands=["gif"])
+    @real_bot.message_handler(commands=["gif"])
     @localized
     @guarded
     def cmd_gif(message):
         run_gif(message)
 
-    @bot.message_handler(commands=["info"])
+    @real_bot.message_handler(commands=["info"])
     @localized
     @guarded
     def cmd_info(message):
         run_info(message)
 
-    @bot.message_handler(commands=["qr"])
+    @real_bot.message_handler(commands=["qr"])
     @localized
     @guarded
     def cmd_qr(message):
@@ -4554,7 +4692,7 @@ if bot:
         bot.send_photo(message.chat.id, buf, reply_parameters=reply_params(message.message_id),
                        timeout=UPLOAD_TIMEOUT)
 
-    @bot.message_handler(commands=["roll"])
+    @real_bot.message_handler(commands=["roll"])
     @localized
     @guarded
     def cmd_roll(message):
@@ -4564,19 +4702,31 @@ if bot:
         except Exception:
             bot.reply_to(message, t("roll_result", n=random.randint(1, 6)))
 
-    @bot.message_handler(commands=["coin"])
+    @real_bot.message_handler(commands=["coin"])
     @localized
     @guarded
     def cmd_coin(message):
         bot.reply_to(message, coin_flip())
 
-    @bot.message_handler(commands=["cache"])
+    @real_bot.message_handler(commands=["cache"])
     @localized
     @guarded
     def cmd_cache(message):
         bot.send_message(message.chat.id, t("cache_entries", n=cache_size()))
 
-    @bot.message_handler(content_types=["audio", "voice", "video_note", "video"])
+    @real_bot.message_handler(commands=["admin"])
+    @localized
+    @guarded
+    def cmd_admin(message):
+        # Admin panel (ADMIN_IDS from the Space env). Non-admins get silence:
+        # the bot does not advertise operator controls to ordinary users.
+        if not is_admin(message.from_user.id):
+            return
+        bot.send_message(message.chat.id, _admin_panel_text(),
+                         reply_markup=_admin_panel_keyboard(),
+                         link_preview_options=NO_PREVIEW)
+
+    @real_bot.message_handler(content_types=["audio", "voice", "video_note", "video"])
     @localized
     @guarded
     def on_audio(message):
@@ -4593,7 +4743,7 @@ if bot:
             return
         handle_identify(message, media.file_id, media.file_unique_id, media.file_size)
 
-    @bot.message_handler(
+    @real_bot.message_handler(
         content_types=["document"],
         func=lambda m: (m.document.mime_type or "").startswith(("audio/", "video/")),
     )
@@ -4611,11 +4761,13 @@ if bot:
             return
         handle_identify(message, d.file_id, d.file_unique_id, d.file_size)
 
-    @bot.message_handler(content_types=["text"])
+    @real_bot.message_handler(content_types=["text"])
     @localized
     @guarded
     def on_text(message):
         if _maintenance_response(message.chat.id, message.from_user.id):
+            return
+        if _consume_add_bot_token(message):  # admin pasted a new bot's token
             return
         if message.text.startswith("/"):
             bot.reply_to(message, t("unknown_command"))
@@ -4630,7 +4782,7 @@ if bot:
 
     # ----- inline mode: @bot query in any chat -----
 
-    @bot.inline_handler(func=lambda q: True)
+    @real_bot.inline_handler(func=lambda q: True)
     @localized
     @guarded
     def on_inline(query):
@@ -4676,7 +4828,7 @@ if bot:
         safe_answer_inline(query, results, cache_time=60, is_personal=True,
                            button=types.InlineQueryResultsButton(t("inline_open_bot"), start_parameter="inline"))
 
-    @bot.chosen_inline_handler(func=lambda r: True)
+    @real_bot.chosen_inline_handler(func=lambda r: True)
     @localized
     @guarded
     def on_inline_chosen(result):
@@ -4691,7 +4843,7 @@ if bot:
 
     # ----- buttons -----
 
-    @bot.callback_query_handler(func=lambda c: True)
+    @real_bot.callback_query_handler(func=lambda c: True)
     @localized
     @guarded
     def on_callback(call):
@@ -4715,6 +4867,12 @@ if bot:
 
         if kind == "langmenu":
             send_language_picker(chat_id, call.from_user)
+            return
+        if kind == "adm":
+            _admin_panel_callback(call, chat_id, message_id, value)
+            return
+        if kind == "delbot":
+            _admin_remove_bot_callback(call, chat_id, message_id, value)
             return
         if kind == "lang" and value in LANGS:
             cache_set(f"lang:{call.from_user.id}", value)
@@ -4795,6 +4953,321 @@ if bot:
                 safe_answer_callback(call, t("protected_removed"), show_alert=True)
 
 
+if _MAIN_BOT:
+    _register_handlers(_MAIN_BOT)
+
+
+# ---------- extra bots over one shared webhook ----------
+# Admins (ADMIN_IDS Space secret) can attach more Telegram bots to this same
+# process: /admin -> "Add bot" -> paste the new bot's token, and the bot
+# validates it (getMe), registers the FULL main-bot handler set on it, sets
+# its webhook (per-bot secret) and persists the token in the meta table
+# (never purged by the kv retention sweep, never logged). Every extra bot
+# is served by ONE Starlette app mounted at /tgw/<bot_id> and one shared
+# dispatch pool — a new bot costs one TeleBot instance, nothing else, so
+# the server does not strain no matter how many bots connect. The main bot
+# keeps long-polling (its token stays in the Space env, never in the DB).
+
+WEBHOOK_PUBLIC_URL = os.getenv("WEBHOOK_PUBLIC_URL", "").strip().rstrip("/")
+_MULTIBOTS = {}    # bot_id int -> {"token", "username", "secret", "added_by", "ts"}
+_EXTRA_BOTS = {}   # bot_id int -> TeleBot instance (webhook dispatch target)
+_MULTIBOTS_LOCK = threading.Lock()
+WEBHOOK_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="webhook")
+_MULTIBOT_ALLOWED_UPDATES = ["message", "callback_query", "inline_query", "chosen_inline_result"]
+
+
+def _webhook_base():
+    """Public base URL for webhook registration (no trailing slash)."""
+    if WEBHOOK_PUBLIC_URL:
+        return WEBHOOK_PUBLIC_URL
+    space_id = os.getenv("SPACE_ID", "").strip()  # HF Spaces: "namespace/name"
+    if "/" in space_id:
+        sub = space_id.replace("/", "-").replace("_", "-").lower()
+        return f"https://{sub}.hf.space"
+    return ""
+
+
+def _webhook_url(bot_id):
+    base = _webhook_base()
+    return f"{base}/tgw/{bot_id}" if base else ""
+
+
+def _make_extra_bot(token):
+    # threaded=False: handlers run synchronously in the dispatch thread, so
+    # the _current_bot context var set there reaches every shared helper.
+    return telebot.TeleBot(token, parse_mode="HTML", threaded=False,
+                           exception_handler=_LogExceptions())
+
+
+def _save_multibots():
+    with _MULTIBOTS_LOCK:
+        store.set_meta("multibots", {str(k): v for k, v in _MULTIBOTS.items()})
+
+
+def _load_multibots():
+    raw = store.get_meta("multibots") or {}
+    loaded = {}
+    for key, entry in raw.items():
+        try:
+            loaded[int(key)] = entry
+        except (TypeError, ValueError):
+            continue
+    with _MULTIBOTS_LOCK:
+        _MULTIBOTS.clear()
+        _MULTIBOTS.update(loaded)
+    return loaded
+
+
+def register_extra_bot(token, added_by=0):
+    """Connect a new bot token: validate via getMe, register the full
+    main-bot handler set, set its webhook (with a per-bot secret) and
+    persist the token. Returns (bot_id, username); raises ValueError with a
+    user-facing reason. The token itself is never logged."""
+    token = (token or "").strip()
+    if token == BOT_TOKEN:
+        raise ValueError(t("adm_err_same"))
+    if not _webhook_base():
+        raise ValueError(t("adm_err_no_webhook_url"))
+    instance = _make_extra_bot(token)
+    try:
+        me = instance.get_me()
+    except Exception as e:
+        log.info("extra bot token rejected (%s)", type(e).__name__)
+        raise ValueError(t("adm_err_bad_token")) from None
+    bot_id = me.id
+    if _MAIN_BOT_ID is not None and bot_id == _MAIN_BOT_ID:
+        raise ValueError(t("adm_err_same"))
+    with _MULTIBOTS_LOCK:
+        known = bot_id in _MULTIBOTS
+    if known:
+        raise ValueError(t("adm_err_exists"))
+    secret = secrets.token_hex(16)
+    _register_handlers(instance)
+    instance.set_webhook(url=_webhook_url(bot_id), secret_token=secret,
+                         drop_pending_updates=True, max_connections=40,
+                         allowed_updates=_MULTIBOT_ALLOWED_UPDATES)
+    entry = {"token": token, "username": me.username, "secret": secret,
+             "added_by": added_by, "ts": int(time.time())}
+    with _MULTIBOTS_LOCK:
+        _MULTIBOTS[bot_id] = entry
+        _EXTRA_BOTS[bot_id] = instance
+    _save_multibots()
+    _INST_USERNAMES[id(instance)] = me.username
+    setup_bot_profile(instance)  # same commands/descriptions as the main bot
+    log.info("extra bot @%s (%s) connected via webhook", me.username, bot_id)
+    return bot_id, me.username
+
+
+def remove_extra_bot(bot_id):
+    """Disconnect an extra bot: drop its webhook and forget the token.
+    Returns the removed registry entry, or None when unknown."""
+    with _MULTIBOTS_LOCK:
+        entry = _MULTIBOTS.pop(bot_id, None)
+        instance = _EXTRA_BOTS.pop(bot_id, None)
+    if entry is None:
+        return None
+    _save_multibots()
+    if instance is not None:
+        try:
+            instance.delete_webhook(drop_pending_updates=True)
+        except Exception as e:
+            log.info("extra bot webhook delete failed (%s)", type(e).__name__)
+        _INST_USERNAMES.pop(id(instance), None)
+    log.info("extra bot @%s (%s) disconnected", entry.get("username"), bot_id)
+    return entry
+
+
+def _restore_extra_bots():
+    """Recreate every persisted extra bot and re-assert its webhook (cheap
+    and idempotent; also repairs the URL after a Space rename/rebuild).
+    A broken entry is skipped with a warning, never fatal to the main bot."""
+    entries = _load_multibots()
+    if not entries:
+        return
+    for bot_id, entry in sorted(entries.items()):
+        try:
+            instance = _make_extra_bot(entry["token"])
+            me = instance.get_me()
+            _register_handlers(instance)
+            instance.set_webhook(url=_webhook_url(bot_id), secret_token=entry["secret"],
+                                 drop_pending_updates=False, max_connections=40,
+                                 allowed_updates=_MULTIBOT_ALLOWED_UPDATES)
+            entry["username"] = me.username
+            with _MULTIBOTS_LOCK:
+                _EXTRA_BOTS[bot_id] = instance
+            _INST_USERNAMES[id(instance)] = me.username
+            log.info("restored extra bot @%s (%s)", me.username, bot_id)
+        except Exception as e:
+            log.warning("extra bot %s restore failed (%s)", bot_id, type(e).__name__)
+    _save_multibots()
+
+
+def _dispatch_update(instance, update):
+    """Run one webhook update on its bot: handlers execute in THIS thread
+    (threaded=False), with _current_bot pointing at the right instance so
+    all shared helpers answer through that bot's token."""
+    token = _current_bot.set(instance)
+    try:
+        instance.process_new_updates([update])
+    except Exception as e:
+        log.info("extra bot update failed (%s)", type(e).__name__)
+    finally:
+        _current_bot.reset(token)
+
+
+async def _webhook_endpoint(request):
+    try:
+        bot_id = int(request.path_params["bot_id"])
+    except (KeyError, TypeError, ValueError):
+        return Response(status_code=404)
+    with _MULTIBOTS_LOCK:
+        entry = _MULTIBOTS.get(bot_id)
+        instance = _EXTRA_BOTS.get(bot_id)
+    if entry is None or instance is None:
+        return Response(status_code=404)
+    if not hmac.compare_digest(request.headers.get("x-telegram-bot-api-secret-token", ""),
+                               entry.get("secret", "")):
+        return Response(status_code=403)
+    try:
+        update = telebot.types.Update.de_json((await request.body()).decode("utf-8"))
+    except Exception:
+        return Response(status_code=400)
+    # Acknowledge immediately; the (potentially slow) handlers run on the
+    # shared pool — Telegram never waits on a download.
+    WEBHOOK_POOL.submit(_dispatch_update, instance, update)
+    return Response(status_code=200)
+
+
+def build_webhook_app():
+    """One shared Starlette app serving every extra bot at /tgw/<bot_id>."""
+    return Starlette(routes=[Route("/{bot_id}", _webhook_endpoint, methods=["POST"])])
+
+
+# ---------- in-chat admin panel (/admin) ----------
+
+def _admin_panel_text():
+    return t("adm_title")
+
+
+def _admin_panel_keyboard():
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton(t("adm_status"), callback_data="adm:status"))
+    kb.row(types.InlineKeyboardButton(t("adm_bots"), callback_data="adm:bots"),
+           types.InlineKeyboardButton(t("adm_add"), callback_data="adm:add"))
+    kb.row(types.InlineKeyboardButton(t("adm_webhook"), callback_data="adm:webhook"))
+    return kb
+
+
+def _admin_status_text():
+    engines = " ".join(
+        f"{name}={'✓' if path else '✗'}"
+        for name, path in (("deno", _runtime_exe("deno")), ("node", _runtime_exe("node")),
+                           ("ffmpeg", _ffmpeg_exe()), ("gallery-dl", _runtime_exe("gallery-dl"))))
+    lines = [t("adm_status_header"),
+             t("adm_main_bot", username=BOT_USERNAME or "—"),
+             t("adm_extra_bots", n=len(_MULTIBOTS)),
+             t("adm_cobalt", state=t("adm_on") if COBALT_API_URL else t("adm_off")),
+             t("adm_cache", n=cache_size()),
+             engines]
+    return "\n".join(lines)
+
+
+def _bots_list_text():
+    lines = [t("adm_bots_header"), t("adm_main_bot", username=BOT_USERNAME or "—")]
+    with _MULTIBOTS_LOCK:
+        entries = sorted(_MULTIBOTS.items())
+    for bot_id, entry in entries:
+        lines.append(t("adm_bot_line", username=entry.get("username") or "?", bot_id=bot_id))
+    if not entries:
+        lines.append(t("adm_no_bots"))
+    return "\n".join(lines)
+
+
+def _bots_list_keyboard():
+    kb = types.InlineKeyboardMarkup()
+    with _MULTIBOTS_LOCK:
+        entries = sorted(_MULTIBOTS.items())
+    for bot_id, entry in entries:
+        kb.row(types.InlineKeyboardButton(
+            t("adm_remove", username=entry.get("username") or str(bot_id)),
+            callback_data=f"delbot:{bot_id}"))
+    kb.row(types.InlineKeyboardButton(t("adm_back"), callback_data="adm:menu"))
+    return kb
+
+
+def _webhook_info_text():
+    base = _webhook_base()
+    return t("adm_webhook_on", url=base) if base else t("adm_webhook_off")
+
+
+def _admin_panel_callback(call, chat_id, message_id, value):
+    if not is_admin(call.from_user.id):
+        return
+    if value == "add":
+        cache_set(f"addbot_wait:{call.from_user.id}", 1)
+        text, markup = t("adm_send_token"), None
+    elif value == "status":
+        text, markup = _admin_status_text(), _admin_panel_keyboard()
+    elif value == "bots":
+        text, markup = _bots_list_text(), _bots_list_keyboard()
+    elif value == "webhook":
+        text, markup = _webhook_info_text(), _admin_panel_keyboard()
+    else:
+        text, markup = _admin_panel_text(), _admin_panel_keyboard()
+    try:
+        bot.edit_message_text(text, chat_id, message_id, reply_markup=markup,
+                              link_preview_options=NO_PREVIEW)
+    except Exception:
+        pass
+
+
+def _admin_remove_bot_callback(call, chat_id, message_id, value):
+    if not is_admin(call.from_user.id):
+        return
+    try:
+        bot_id = int(value)
+    except (TypeError, ValueError):
+        return
+    entry = remove_extra_bot(bot_id)
+    status = (t("adm_removed", username=(entry or {}).get("username") or str(bot_id))
+              if entry else t("adm_not_found"))
+    try:
+        bot.edit_message_text(f"{status}\n\n{_bots_list_text()}", chat_id, message_id,
+                              reply_markup=_bots_list_keyboard(),
+                              link_preview_options=NO_PREVIEW)
+    except Exception:
+        pass
+
+
+def _consume_add_bot_token(message):
+    """Admin 'Add bot' flow: the next text from that admin is the new bot's
+    token. The token message is deleted, the token validated/connected, and
+    the admin told the result. Returns True when consumed."""
+    user_id = message.from_user.id
+    if not is_admin(user_id):
+        return False
+    if not cache_get(f"addbot_wait:{user_id}", ttl=180):
+        return False
+    store.delete(f"addbot_wait:{user_id}")
+    chat_id = message.chat.id
+    try:
+        bot.delete_message(chat_id, message.message_id)
+    except Exception:
+        pass  # best-effort hygiene; the token still works only for this bot
+    m = re.search(r"\d{5,}:[A-Za-z0-9_-]{30,}", message.text or "")
+    if not m:
+        bot.send_message(chat_id, t("adm_err_bad_token"), link_preview_options=NO_PREVIEW)
+        return True
+    try:
+        bot_id, username = register_extra_bot(m.group(0), added_by=user_id)
+    except ValueError as e:
+        bot.send_message(chat_id, str(e), link_preview_options=NO_PREVIEW)
+        return True
+    bot.send_message(chat_id, t("adm_added", username=username, bot_id=bot_id),
+                     reply_markup=_admin_panel_keyboard(), link_preview_options=NO_PREVIEW)
+    return True
+
+
 def _close_all_connections():
     """Close every Telegram connection this process may hold.
 
@@ -4804,7 +5277,7 @@ def _close_all_connections():
     answer 409 ("terminated by other getUpdates request; make sure that only
     one bot instance is running"), so a restart must start from a clean slate.
     """
-    if bot is None:
+    if not bot:
         return
     try:
         bot.stop_polling()
@@ -4834,7 +5307,7 @@ def _close_all_connections():
 
 
 def run_bot():
-    global bot_status, BOT_USERNAME
+    global bot_status, BOT_USERNAME, _MAIN_BOT_ID
     # Fetch the Rust media-probe binary in the background (one-time, into
     # the HF Bucket /data/bin); the Python header parser covers everything
     # until it lands — and forever if the download is unavailable.
@@ -4847,8 +5320,11 @@ def run_bot():
             _close_all_connections()
             me = bot.get_me()
             BOT_USERNAME = me.username
+            _MAIN_BOT_ID = getattr(me, "id", None)
+            _INST_USERNAMES[id(_MAIN_BOT)] = me.username
             bot_status = f"✅ Telegram bot **@{me.username}** is running."
             log.info("🚀 Bot @%s started (long polling)", me.username)
+            SIDE_POOL.submit(_restore_extra_bots)
             SIDE_POOL.submit(setup_bot_profile)
             SIDE_POOL.submit(setup_menu_button)
             bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True,
@@ -5057,6 +5533,18 @@ def _mount_miniapp():
         return None
 
 
+def _mount_webhook():
+    """Mount the shared extra-bots webhook receiver at /tgw/<bot_id>."""
+    try:
+        demo.app.mount("/tgw", build_webhook_app(), name="tgw")
+        log.info("Webhook receiver mounted at /tgw (public base: %s)",
+                 _webhook_base() or "NOT SET — set WEBHOOK_PUBLIC_URL")
+        return True
+    except Exception as e:
+        log.error("Failed to mount webhook receiver: %s", e)
+        return False
+
+
 with gr.Blocks(title="In deployment") as demo:
     gr.HTML(PLACEHOLDER_HTML)
 
@@ -5070,6 +5558,7 @@ if __name__ == "__main__":
     # so the Mini App must be mounted onto the final app object once it exists.
     demo.launch(prevent_thread_lock=True)
     _mount_miniapp()
+    _mount_webhook()
     try:
         while True:
             time.sleep(3600)

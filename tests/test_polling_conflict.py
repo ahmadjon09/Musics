@@ -49,7 +49,7 @@ class FakeBot:
 
     def get_me(self):
         self.calls.append('get_me')
-        return SimpleNamespace(username='testbot')
+        return SimpleNamespace(username='testbot', id=1)
 
     def infinity_polling(self, **kwargs):
         self.calls.append('polling')
@@ -67,6 +67,9 @@ def build_env(bot):
         'requests': requests,
         'telebot': telebot,
         'SIDE_POOL': SimpleNamespace(submit=lambda fn: None),
+        '_MAIN_BOT': bot,
+        '_restore_extra_bots': lambda: None,
+        '_INST_USERNAMES': {},
         'setup_bot_profile': lambda: None,
         'setup_menu_button': lambda: None,
         'start_rust_download': lambda: None,

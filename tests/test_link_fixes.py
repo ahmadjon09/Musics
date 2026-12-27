@@ -161,6 +161,61 @@ class XFxtwitterPhotosTests(unittest.TestCase):
             x_media.x_photo_urls_fx("https://x.com/u/status/42", session=_session(payload)), [])
 
 
+class XMediaEntriesTests(unittest.TestCase):
+    """Mirror-API layers (2026-12): FxTwitter v2 first, legacy shape still
+    accepted, VxTwitter when FxTwitter has nothing (syndication is 403)."""
+
+    URL = "https://x.com/NASA/status/2102748685792596449"
+
+    @staticmethod
+    def _router_session(routes):
+        session = Mock()
+
+        def get(url, **kwargs):
+            for key, payload in routes.items():
+                if key in url:
+                    return Mock(json=lambda p=payload: p, status_code=200)
+            return Mock(json=lambda: {}, status_code=404)
+
+        session.get.side_effect = get
+        return session
+
+    def test_v2_mixed_entries_in_order_variants_best_first(self):
+        payload = {"code": 200, "status": {"media": {"all": [
+            {"type": "photo", "url": "https://pbs.twimg.com/media/P1.jpg"},
+            {"type": "video", "url": "https://video.twimg.com/v/1080.mp4", "formats": [
+                {"url": "https://video.twimg.com/v/pl.m3u8", "container": "m3u8"},
+                {"url": "https://video.twimg.com/v/480.mp4", "bitrate": 288000, "container": "mp4"},
+                {"url": "https://video.twimg.com/v/1080.mp4", "bitrate": 10368000, "container": "mp4"},
+            ]},
+            {"type": "gif", "url": "https://video.twimg.com/g/240.mp4", "formats": [
+                {"url": "https://video.twimg.com/g/240.mp4", "bitrate": 0, "container": "mp4"}]},
+        ]}}}
+        session = self._router_session({"api.fxtwitter.com/2/status/": payload})
+        entries = x_media.x_media_entries(self.URL, session=session)
+        self.assertEqual([e["kind"] for e in entries], ["photo", "video", "gif"])
+        self.assertEqual(entries[0]["url"], "https://pbs.twimg.com/media/P1.jpg?name=orig")
+        self.assertEqual([v["url"] for v in entries[1]["variants"]],
+                         ["https://video.twimg.com/v/1080.mp4",
+                          "https://video.twimg.com/v/480.mp4"])
+        variants = x_media.x_media_variants(self.URL, session=session)
+        self.assertEqual(variants[0]["url"], "https://video.twimg.com/v/1080.mp4")
+        self.assertTrue(variants[-1]["gif"])
+
+    def test_vxtwitter_fallback_when_fxtwitter_empty(self):
+        # Real VxTwitter payloads call photos "image", not "photo" — and can
+        # mix a video and an image in ONE post (tweet 1577730467436138524).
+        vx = {"media_extended": [
+            {"type": "video", "url": "https://video.twimg.com/tweet_video/FeU5fh1XkA0vDAE.mp4"},
+            {"type": "image", "url": "https://pbs.twimg.com/media/FeU5fhPXkCoZXZB.jpg"},
+        ], "mediaURLs": []}
+        session = self._router_session({"api.vxtwitter.com/status/": vx})
+        entries = x_media.x_media_entries(self.URL, session=session)
+        self.assertEqual([e["kind"] for e in entries], ["video", "photo"])
+        self.assertEqual(entries[0]["url"], "https://video.twimg.com/tweet_video/FeU5fh1XkA0vDAE.mp4")
+        self.assertEqual(entries[1]["url"], "https://pbs.twimg.com/media/FeU5fhPXkCoZXZB.jpg?name=orig")
+
+
 class CobaltLocalProcessingTests(unittest.TestCase):
     def _fake_run(self, payload):
         def fake_run(cmd, **kwargs):

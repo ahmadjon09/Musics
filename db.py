@@ -155,6 +155,36 @@ class SQLiteStore:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM kv WHERE key = ?", (key,))
 
+    # ---------- meta (never purged by the retention sweep) ----------
+
+    def get_meta(self, key):
+        """Value from the meta table (settings that must outlive the 30-day
+        kv purge — e.g. the extra-bots registry), or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return None
+
+    def set_meta(self, key, value):
+        """Persist a meta value (JSON). Unserializable values are skipped."""
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError) as e:
+            log.warning("Failed to serialize meta entry %r: %s", key, e)
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, text))
+
+    def delete_meta(self, key):
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
     def keys_with_prefix(self, prefix):
         with self._lock:
             rows = self._conn.execute(

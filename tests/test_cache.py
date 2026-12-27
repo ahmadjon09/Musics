@@ -32,6 +32,26 @@ def make_wrappers(store):
 
 
 class SQLiteStoreTests(unittest.TestCase):
+    def test_meta_survives_reopen_and_purge(self):
+        # The extra-bots registry lives in meta: the 30-day kv purge must
+        # never delete bot tokens (a purged registry would orphan webhooks).
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / 'cache.db')
+            store = SQLiteStore(path)
+            store.set_meta("multibots", {"777": {"token": "t", "username": "b"}})
+            self.assertEqual(store.get_meta("multibots"),
+                             {"777": {"token": "t", "username": "b"}})
+            store.set("old-entry", "x")
+            removed = store.purge_expired(max_age=-1)  # purge everything purgeable
+            self.assertGreaterEqual(removed, 1)
+            self.assertEqual(store.get_meta("multibots"),
+                             {"777": {"token": "t", "username": "b"}})
+            store.delete_meta("multibots")
+            self.assertIsNone(store.get_meta("multibots"))
+            store.close()
+            reopened = SQLiteStore(path)
+            self.assertIsNone(reopened.get_meta("multibots"))
+
     def test_entries_survive_reopen(self):
         with tempfile.TemporaryDirectory() as d:
             path = str(Path(d) / 'cache.db')
