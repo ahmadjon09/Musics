@@ -67,7 +67,7 @@ from telebot import apihelper, types
 
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 
 from db import open_store, migrate_legacy_json, read_legacy_json
 from i18n import LANGS, set_lang, t, tracks_count
@@ -4492,6 +4492,140 @@ def setup_menu_button():
         log.warning("Could not set menu button (%s); register the Mini App with BotFather instead", e)
 
 
+# ---------- official-site branding (kuyim.uz assets) ----------
+
+BRAND_SITE = "kuyim.uz"
+BRAND_GIF_URL = "https://raw.githubusercontent.com/ahmadjon09/Kuyim/main/public/bot-loop.gif"
+BRAND_LOGO_URL = "https://raw.githubusercontent.com/ahmadjon09/Kuyim/main/public/icon-192.png"
+_BRAND_CACHE = {}
+
+
+def _brand_asset_dir():
+    try:
+        path = "/data/musics/assets"
+        os.makedirs(path, exist_ok=True)
+        return path
+    except Exception:
+        path = os.path.join(tempfile.gettempdir(), "musics-brand-assets")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+
+def _fetch_brand_asset(url, filename, magic):
+    """Download a brand asset once (then serve from the local cache) and
+    verify its magic bytes. None on any failure — branding is cosmetic
+    and must never break bot startup."""
+    if filename in _BRAND_CACHE:
+        return _BRAND_CACHE[filename]
+    path = os.path.join(_brand_asset_dir(), filename)
+    try:
+        if not (os.path.exists(path) and os.path.getsize(path) > 0):
+            r = requests.get(url, timeout=(10, 60), stream=True)
+            r.raise_for_status()
+            tmp = path + ".part"
+            size = 0
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(65536):
+                    size += len(chunk)
+                    if size > 8 * 1024 * 1024:
+                        raise ValueError("brand asset too large")
+                    f.write(chunk)
+            os.replace(tmp, path)
+        with open(path, "rb") as f:
+            data = f.read(8 * 1024 * 1024)
+    except Exception as e:
+        log.info("brand asset %s fetch failed (%s)", filename, type(e).__name__)
+        return None
+    if not data.startswith(magic):
+        log.info("brand asset %s has unexpected format", filename)
+        return None
+    _BRAND_CACHE[filename] = data
+    return data
+
+
+def _gif_to_mp4(gif_bytes):
+    """bot-loop.gif -> square silent MP4: Telegram's animated profile
+    photo (InputProfilePhotoAnimated) accepts MPEG4 video, not GIF."""
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "loop.gif")
+            dst = os.path.join(d, "loop.mp4")
+            with open(src, "wb") as f:
+                f.write(gif_bytes)
+            subprocess.run([exe, "-y", "-i", src, "-an",
+                            "-vf", "scale=512:512:force_original_aspect_ratio=increase,crop=512:512",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-movflags", "+faststart", dst],
+                           check=True, capture_output=True, timeout=120)
+            with open(dst, "rb") as f:
+                return f.read() or None
+    except Exception as e:
+        log.info("brand gif->mp4 conversion failed (%s)", type(e).__name__)
+        return None
+
+
+def _png_to_jpeg(png_bytes):
+    """Telegram static profile photos are JPG — convert the 192px logo."""
+    try:
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=92)
+        return out.getvalue()
+    except Exception as e:
+        log.info("brand png->jpg conversion failed (%s)", type(e).__name__)
+        return None
+
+
+def _apply_bot_photo(target, bot_id):
+    """Set the bot's profile photo from the official brand assets — once
+    per bot (recorded in the meta table, never purged); afterwards an
+    owner's manual change is never fought. Preference: the animated loop
+    (bot-loop.gif converted to MP4) as animated profile photo, fallback
+    the 192px logo as a static JPEG. Every new webhook bot and restored
+    bot goes through setup_bot_profile, so they brand themselves too."""
+    if not bot_id:
+        return
+    try:
+        applied = store.get_meta("branding_photo") or {}
+    except Exception:
+        applied = {}
+    if str(bot_id) in applied:
+        return
+    kind = None
+    gif = _fetch_brand_asset(BRAND_GIF_URL, "bot-loop.gif", b"GIF8")
+    if gif:
+        mp4 = _gif_to_mp4(gif)
+        if mp4:
+            try:
+                if target.set_my_profile_photo(types.InputProfilePhotoAnimated(
+                        types.InputFile(io.BytesIO(mp4), "bot-loop.mp4"))):
+                    kind = "animated"
+            except Exception as e:
+                log.info("animated brand photo rejected (%s)", type(e).__name__)
+    if kind is None:
+        png = _fetch_brand_asset(BRAND_LOGO_URL, "icon-192.png", b"\x89PNG\r\n\x1a\n")
+        jpg = _png_to_jpeg(png) if png else None
+        if jpg:
+            try:
+                if target.set_my_profile_photo(types.InputProfilePhotoStatic(
+                        types.InputFile(io.BytesIO(jpg), "logo.jpg"))):
+                    kind = "static"
+            except Exception as e:
+                log.info("static brand photo rejected (%s)", type(e).__name__)
+    if kind:
+        applied[str(bot_id)] = kind
+        try:
+            store.set_meta("branding_photo", applied)
+        except Exception:
+            pass
+        log.info("bot %s profile photo applied from brand assets (%s)", bot_id, kind)
+    else:
+        log.info("bot %s: brand profile photo not applied (assets unavailable)", bot_id)
+
+
 def setup_bot_profile(real_bot=None):
     """Command menu + description in every language (description only if the owner hasn't set one).
 
@@ -4520,12 +4654,34 @@ def setup_bot_profile(real_bot=None):
                 types.BotCommand("coin", t("cmd_coin", lang)),
                 types.BotCommand("cancel", t("cmd_cancel", lang)),
             ], language_code=code)
-            if not (target.get_my_description(language_code=code).description or "").strip():
-                target.set_my_description(t("bot_description", lang), language_code=code)
-            if not (target.get_my_short_description(language_code=code).short_description or "").strip():
-                target.set_my_short_description(t("bot_short_description", lang), language_code=code)
+            desc = target.get_my_description(language_code=code).description or ""
+            desc_changed = not desc.strip()
+            if desc_changed:
+                desc = t("bot_description", lang)
+            if BRAND_SITE not in desc:
+                branded = f"{desc.rstrip()}\n\n🌐 {BRAND_SITE}"
+                if len(branded) <= 512:
+                    desc, desc_changed = branded, True
+            if desc_changed:
+                target.set_my_description(desc, language_code=code)
+            short = target.get_my_short_description(language_code=code).short_description or ""
+            short_changed = not short.strip()
+            if short_changed:
+                short = t("bot_short_description", lang)
+            if BRAND_SITE not in short:
+                branded = f"{short.rstrip()} · 🌐 {BRAND_SITE}"
+                if len(branded) <= 120:
+                    short, short_changed = branded, True
+            if short_changed:
+                target.set_my_short_description(short, language_code=code)
         except Exception as e:
             log.warning("could not set bot profile (%s): %s", lang, e)
+    # Official-site profile photo (animated brand loop, logo fallback) —
+    # applied once per bot, then left alone (see _apply_bot_photo).
+    try:
+        _apply_bot_photo(target, target.get_me().id)
+    except Exception as e:
+        log.info("bot photo branding failed (%s)", type(e).__name__)
 
 
 # ---------- maintenance mode ----------
@@ -5113,6 +5269,7 @@ def _restore_extra_bots():
                                  allowed_updates=_MULTIBOT_ALLOWED_UPDATES)
             entry["username"] = me.username
             _INST_USERNAMES[id(instance)] = me.username
+            setup_bot_profile(instance)  # commands/descriptions/brand photo, same as registration
             log.info("restored extra bot @%s (%s)", me.username, bot_id)
         except Exception as e:
             log.warning("extra bot %s restore failed (%s)", bot_id, type(e).__name__)
@@ -5645,11 +5802,37 @@ class MiniAppServices:
         return _miniapp_cache_clear(scope)
 
 
+def _mount_front(path, sub_app, name):
+    """Mount a sub-app at the FRONT of Gradio's route table.
+
+    Gradio's own frontend catch-all can sit ahead of anything appended
+    with .mount(): POSTs to /tgw/... then die with 405 inside Gradio's
+    GET-only frontend route (Telegram reported exactly that: 'Wrong
+    response from the webhook: 405 Method Not Allowed'). Inserting at
+    index 0 makes our prefixes win unconditionally."""
+    demo.app.routes.insert(0, Mount(path, sub_app, name=name))
+
+
+def _mount_self_check(path):
+    """Probe the served route table right after mounting: a POST to an
+    unknown id must reach OUR app (404), never Gradio's catch-all (405)."""
+    try:
+        from starlette.testclient import TestClient
+        client = TestClient(demo.app, raise_server_exceptions=False)
+        code = client.post(f"{path}/__probe__", json={"update_id": 1}).status_code
+        log.info("mount self-check: POST %s/__probe__ -> %s", path, code)
+        return code == 404
+    except Exception as e:
+        log.warning("mount self-check for %s failed (%s)", path, type(e).__name__)
+        return False
+
+
 def _mount_miniapp():
     try:
         svc = MiniAppServices()
         miniapp = build_miniapp_app(svc)
-        demo.app.mount("/miniapp", miniapp, name="miniapp")
+        _mount_front("/miniapp", miniapp, "miniapp")
+        _mount_self_check("/miniapp")
         log.info("Mini App mounted at /miniapp")
         return miniapp
     except Exception as e:
@@ -5660,7 +5843,8 @@ def _mount_miniapp():
 def _mount_webhook():
     """Mount the shared extra-bots webhook receiver at /tgw/<bot_id>."""
     try:
-        demo.app.mount("/tgw", build_webhook_app(), name="tgw")
+        _mount_front("/tgw", build_webhook_app(), "tgw")
+        _mount_self_check("/tgw")
         log.info("Webhook receiver mounted at /tgw (public base: %s)",
                  _webhook_base() or "NOT SET — set WEBHOOK_PUBLIC_URL")
         return True
